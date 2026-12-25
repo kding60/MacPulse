@@ -615,6 +615,7 @@ final class MacPulseTests: XCTestCase {
         XCTAssertLessThan(height(), 900)
     }
 
+    @MainActor
     func testCoreLoadsAndMenuBarIcon() {
         let telemetry = SystemTelemetryCollector()
         _ = telemetry.collectCPU(includeDetails: true)
