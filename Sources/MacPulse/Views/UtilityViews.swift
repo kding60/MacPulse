@@ -5,6 +5,7 @@ import SwiftUI
 
 struct JunkCleanerView: View {
     @Bindable var state: AppState
+    @State var isConfirmingClean = false
 
     private var allSelected: Bool {
         !state.junkCategories.isEmpty && state.junkCategories.allSatisfy(\.isSelected)
@@ -12,16 +13,16 @@ struct JunkCleanerView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
-            DetailHeader(title: "Safe Junk Cleaner") {
+            DetailHeader(title: "Junk files") {
                 state.navigate(to: .overview)
             }
 
             if let freed = state.lastFreedBytes {
-                PulseCard(padding: 10) {
+                PulseCard {
                     HStack(spacing: 8) {
                         Image(systemName: "checkmark.circle.fill")
                             .foregroundStyle(PulseTheme.emerald)
-                        Text("Freed \(Formatters.bytes(freed)) safely.")
+                        Text("Freed \(Formatters.bytes(freed))")
                             .font(.system(size: 12, weight: .semibold))
                             .monospacedDigit()
                             .foregroundStyle(PulseTheme.textPrimary)
@@ -30,7 +31,7 @@ struct JunkCleanerView: View {
                 }
             }
 
-            PulseCard(padding: 10) {
+            PulseCard {
                 VStack(alignment: .leading, spacing: 6) {
                     if state.isScanningJunk {
                         HStack(spacing: 8) {
@@ -49,11 +50,11 @@ struct JunkCleanerView: View {
                             .padding(.vertical, 16)
                     } else {
                         HStack {
-                            Text("Safe regenerable locations")
+                            Text("Choose what to delete")
                                 .font(.system(size: 10.5, weight: .medium))
                                 .foregroundStyle(PulseTheme.textMuted)
                             Spacer()
-                            Button(allSelected ? "Deselect All" : "Select All") {
+                            Button(allSelected ? "Deselect all" : "Select all") {
                                 let target = !allSelected
                                 for i in state.junkCategories.indices {
                                     state.junkCategories[i].isSelected = target
@@ -61,7 +62,7 @@ struct JunkCleanerView: View {
                             }
                             .buttonStyle(.plain)
                             .font(.system(size: 10.5, weight: .semibold))
-                            .foregroundStyle(PulseTheme.blue)
+                            .foregroundStyle(PulseTheme.blueText)
                         }
                         .padding(.bottom, 2)
 
@@ -72,35 +73,52 @@ struct JunkCleanerView: View {
                                 bytes: cat.bytes,
                                 isSelected: $cat.isSelected
                             )
+                            .padding(.horizontal, -6) // Room for the highlight around the row
                         }
                     }
                 }
             }
 
-            HStack {
-                PillActionButton(
-                    title: "Rescan",
-                    systemImage: "arrow.clockwise",
-                    disabled: state.isScanningJunk || state.isCleaningJunk
-                ) {
-                    state.scanJunk()
+            if isConfirmingClean {
+                HStack {
+                    Text("Permanently delete \(Formatters.bytes(state.selectedJunkBytes))?")
+                        .font(.system(size: 12, weight: .semibold))
+                        .monospacedDigit()
+                        .foregroundStyle(PulseTheme.textPrimary)
+                    Spacer()
+                    ConfirmDeleteButtons {
+                        isConfirmingClean = false
+                        state.cleanSelectedJunk()
+                    } onCancel: {
+                        isConfirmingClean = false
+                    }
                 }
+            } else {
+                HStack {
+                    PillActionButton(
+                        title: "Rescan",
+                        disabled: state.isScanningJunk || state.isCleaningJunk
+                    ) {
+                        state.scanJunk()
+                    }
 
-                Spacer()
+                    Spacer()
 
-                PillActionButton(
-                    title: state.isCleaningJunk
-                        ? "Cleaning…"
-                        : "Clean \(Formatters.bytes(state.selectedJunkBytes))",
-                    systemImage: "sparkles",
-                    tint: PulseTheme.emerald,
-                    active: true,
-                    disabled: state.isScanningJunk || state.isCleaningJunk || state.selectedJunkBytes == 0
-                ) {
-                    state.cleanSelectedJunk()
+                    PillActionButton(
+                        title: state.isCleaningJunk
+                            ? "Deleting…"
+                            : "Delete \(Formatters.bytes(state.selectedJunkBytes))…",
+                        tint: PulseTheme.blueText,
+                        active: true,
+                        disabled: state.isScanningJunk || state.isCleaningJunk || state.selectedJunkBytes == 0
+                    ) {
+                        isConfirmingClean = true
+                    }
                 }
             }
         }
+        // What was confirmed must be what gets deleted
+        .onChange(of: state.junkCategories.map(\.isSelected)) { isConfirmingClean = false }
         .onAppear {
             if state.junkCategories.isEmpty && !state.isScanningJunk {
                 state.scanJunk()
@@ -131,9 +149,9 @@ private struct JunkCategoryRow: View {
             }
             Spacer()
             Text(Formatters.bytes(bytes))
-                .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
+                .font(.system(size: 11.5, weight: .semibold))
                 .monospacedDigit()
-                .foregroundStyle(isSelected ? PulseTheme.emerald : PulseTheme.textSecondary)
+                .foregroundStyle(isSelected ? PulseTheme.textPrimary : PulseTheme.textMuted)
         }
         .padding(.horizontal, 6)
         .padding(.vertical, 5)
@@ -152,6 +170,20 @@ private struct JunkCategoryRow: View {
 struct SettingsView: View {
     @Bindable var state: AppState
 
+    private func settingLabel(_ text: String) -> some View {
+        Text(text)
+            .font(.system(size: 12))
+            .foregroundStyle(PulseTheme.textPrimary)
+            .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private var helperStatus: (label: String, color: Color) {
+        if !state.helperInstalled { return ("Not installed", PulseTheme.amber) }
+        // With the macOS limit the helper only frees up memory, which any version can do.
+        if state.needsHelperUpdate { return ("Update needed", PulseTheme.amber) }
+        return ("Installed", PulseTheme.emerald)
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             DetailHeader(title: "Settings") {
@@ -160,55 +192,55 @@ struct SettingsView: View {
 
             PulseCard {
                 VStack(alignment: .leading, spacing: 10) {
-                    Text("Menu Bar Display")
+                    Text("Menu bar")
                         .font(.system(size: 11.5, weight: .semibold))
                         .foregroundStyle(PulseTheme.textSecondary)
 
                     Picker("", selection: $state.menuBarStyle) {
-                        Text("Icon Only").tag(MenuBarStyle.iconOnly)
-                        Text("Minimal Dot").tag(MenuBarStyle.minimalDot)
+                        Text("Icon").tag(MenuBarStyle.iconOnly)
+                        Text("Dot").tag(MenuBarStyle.minimalDot)
                     }
                     .pickerStyle(.segmented)
                     .labelsHidden()
 
                     Divider().opacity(0.2)
 
-                    Toggle("Show Temperature in Fahrenheit (°F)", isOn: $state.useFahrenheit)
+                    Toggle(isOn: $state.useFahrenheit) { settingLabel("Show temperature in °F") }
                         .toggleStyle(.switch)
                         .controlSize(.small)
-                        .font(.system(size: 12))
 
-                    Toggle("Launch MacPulse at Login", isOn: Binding(
+                    Toggle(isOn: Binding(
                         get: { state.launchAtLogin },
                         set: { state.setLaunchAtLogin($0) }
-                    ))
+                    )) { settingLabel("Open MacPulse at login") }
                     .toggleStyle(.switch)
                     .controlSize(.small)
-                    .font(.system(size: 12))
                 }
             }
 
             PulseCard {
                 VStack(alignment: .leading, spacing: 8) {
                     HStack {
-                        Text("AppleSMC Helper")
+                        Text("Helper tool")
                             .font(.system(size: 12, weight: .semibold))
                             .foregroundStyle(PulseTheme.textPrimary)
                         Spacer()
-                        Text(state.helperInstalled ? "Installed" : "Not Installed")
+                        Text(helperStatus.label)
                             .font(.system(size: 11, weight: .semibold))
-                            .foregroundStyle(state.helperInstalled ? PulseTheme.emerald : PulseTheme.amber)
+                            .foregroundStyle(helperStatus.color)
                             .padding(.horizontal, 7)
                             .padding(.vertical, 2)
-                            .background((state.helperInstalled ? PulseTheme.emerald : PulseTheme.amber).opacity(0.14), in: Capsule())
+                            .background(helperStatus.color.opacity(0.14), in: Capsule())
                     }
-                    Text(state.helperInstallError ?? "Located at /usr/local/bin/macpulse-smc. Enables 80% battery charge limiting, Discharge mode, and Memory Free Up.")
+                    Text(state.helperInstallError ?? (state.usesNativeLimit
+                        ? "Only used to free up memory. macOS handles your charge limit."
+                        : "Lets MacPulse limit charging, discharge the battery and free up memory."))
                         .font(.system(size: 10.5))
                         .foregroundStyle(PulseTheme.textSecondary)
 
                     HStack(spacing: 8) {
                         PillActionButton(
-                            title: state.isInstallingHelper ? "Installing…" : (state.helperInstalled ? "Update Helper…" : "Install Helper…"),
+                            title: state.isInstallingHelper ? "Installing…" : (!state.helperInstalled ? "Install…" : state.helperOutdated ? "Update…" : "Reinstall…"),
                             tint: state.helperInstalled ? PulseTheme.textPrimary : PulseTheme.amber,
                             active: !state.helperInstalled,
                             disabled: state.isInstallingHelper
@@ -216,18 +248,17 @@ struct SettingsView: View {
                             state.installHelperWithAdminPrompt()
                         }
 
-                        PillActionButton(title: "Re-check") {
+                        PillActionButton(title: "Check again") {
                             state.refreshHelperStatus()
-                        }
-
-                        Spacer()
-
-                        PillActionButton(title: "Quit MacPulse", tint: PulseTheme.coral, active: true) {
-                            state.quitApp()
                         }
                     }
                     .padding(.top, 2)
                 }
+            }
+
+            HStack {
+                Spacer()
+                PillActionButton(title: "Quit MacPulse") { state.quitApp() }
             }
         }
     }

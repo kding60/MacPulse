@@ -1,53 +1,6 @@
 import AppKit
 import SwiftUI
 
-// MARK: - Process Row with Hover Quit Affordance
-
-private struct ConsumerRow: View {
-    let proc: ProcessConsumer
-    let metricText: String
-    let highlightMetric: Bool
-    let onQuit: () -> Void
-    @State private var rowHover = false
-    @State private var quitHover = false
-
-    var body: some View {
-        HStack(spacing: 8) {
-            Image(nsImage: appIcon(for: proc))
-                .resizable()
-                .frame(width: 18, height: 18)
-            Text(proc.name)
-                .font(.system(size: 12, weight: .medium))
-                .foregroundStyle(PulseTheme.textPrimary)
-                .lineLimit(1)
-            Spacer()
-            Text(metricText)
-                .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
-                .monospacedDigit()
-                .foregroundStyle(highlightMetric ? PulseTheme.amber : PulseTheme.textSecondary)
-                .frame(minWidth: 54, alignment: .trailing)
-
-            Button("Quit", action: onQuit)
-                .buttonStyle(.plain)
-                .font(.system(size: 11, weight: .semibold))
-                .foregroundStyle(quitHover ? PulseTheme.coral : PulseTheme.textSecondary)
-                .padding(.horizontal, 7)
-                .padding(.vertical, 3)
-                .background(
-                    Capsule().fill(quitHover ? PulseTheme.coral.opacity(0.18) : Color.white.opacity(rowHover ? 0.08 : 0.0))
-                )
-                .onHover { quitHover = $0 }
-        }
-        .padding(.horizontal, 6)
-        .padding(.vertical, 4)
-        .background(
-            RoundedRectangle(cornerRadius: 7, style: .continuous)
-                .fill(rowHover ? Color.white.opacity(0.05) : Color.clear)
-        )
-        .onHover { rowHover = $0 }
-    }
-}
-
 // MARK: - CPU Detail View
 
 struct CPUDetailView: View {
@@ -55,7 +8,7 @@ struct CPUDetailView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
-            DetailHeader(title: state.cpu.chipName) {
+            DetailHeader(title: "CPU", subtitle: state.cpu.chipName) {
                 state.navigate(to: .overview)
             }
 
@@ -67,94 +20,43 @@ struct CPUDetailView: View {
                 VStack(alignment: .leading, spacing: 9) {
                     legendRow(color: Color.white.opacity(0.32), value: state.cpu.availablePercent, label: "Available")
                     legendRow(color: PulseTheme.blue, value: state.cpu.userPercent, label: "User")
-                    legendRow(color: PulseTheme.coral, value: state.cpu.systemPercent, label: "System")
+                    legendRow(color: PulseTheme.purple, value: state.cpu.systemPercent, label: "System")
                 }
                 .frame(width: 90, alignment: .leading)
             }
 
-            // Uptime + Temperature Cards
             HStack(spacing: 10) {
-                PulseCard {
-                    VStack(alignment: .leading, spacing: 4) {
-                        HStack {
-                            Label("Uptime", systemImage: "clock")
-                                .font(.system(size: 12, weight: .semibold))
-                                .foregroundStyle(PulseTheme.textPrimary)
-                            Spacer()
-                            Text(Formatters.uptime(state.cpu.uptimeSeconds))
-                                .font(.system(size: 12.5, weight: .bold, design: .rounded))
-                                .monospacedDigit()
-                                .foregroundStyle(PulseTheme.textPrimary)
-                        }
-                        Text("Time since last system boot.")
-                            .font(.system(size: 10.5))
-                            .foregroundStyle(PulseTheme.textSecondary)
-                    }
-                }
-
-                PulseCard {
-                    VStack(alignment: .leading, spacing: 4) {
-                        HStack {
-                            Label("Temp", systemImage: "thermometer.medium")
-                                .font(.system(size: 12, weight: .semibold))
-                                .foregroundStyle(PulseTheme.textPrimary)
-                            Spacer()
-                            Text(Formatters.temperature(state.cpu.temperatureCelsius, useFahrenheit: state.useFahrenheit))
-                                .font(.system(size: 12.5, weight: .bold, design: .rounded))
-                                .monospacedDigit()
-                                .foregroundStyle(tempColor(state.cpu.temperatureCelsius))
-                        }
-                        Text(tempSummary(state.cpu.temperatureCelsius))
-                            .font(.system(size: 10.5))
-                            .foregroundStyle(PulseTheme.textSecondary)
-                    }
-                }
+                StatTile(
+                    systemImage: "thermometer.medium", title: "Temperature",
+                    value: Formatters.temperature(state.cpu.temperatureCelsius, useFahrenheit: state.useFahrenheit),
+                    valueColor: tempColor(state.cpu.temperatureCelsius),
+                    caption: tempSummary(state.cpu.temperatureCelsius)
+                )
+                StatTile(
+                    systemImage: "clock", title: "Uptime",
+                    value: Formatters.uptime(state.cpu.uptimeSeconds),
+                    caption: "Since the last restart"
+                )
             }
 
-            // Top CPU Consumers
-            Text("Top Consumers")
-                .font(.system(size: 12.5, weight: .semibold))
-                .foregroundStyle(PulseTheme.textPrimary)
-                .padding(.top, 2)
+            ProcessListView(title: "Using the most CPU", state: state, processes: state.topCPUConsumers) {
+                (String(format: "%.1f%%", $0.cpuPercent), $0.cpuPercent > 80)
+            }
 
-            PulseCard(padding: 8) {
-                if state.topCPUConsumers.isEmpty {
-                    HStack(spacing: 8) {
-                        ProgressView().controlSize(.small)
-                        Text("Sampling processes…")
-                            .font(.system(size: 11.5))
-                            .foregroundStyle(PulseTheme.textSecondary)
-                    }
-                    .frame(maxWidth: .infinity, alignment: .center)
-                    .padding(.vertical, 14)
-                } else {
-                    VStack(spacing: 3) {
-                        HStack {
-                            Text("Process name")
-                            Spacer()
-                            Text("CPU %")
-                                .frame(width: 54, alignment: .trailing)
-                            Text("")
-                                .frame(width: 44)
-                        }
-                        .font(.system(size: 10, weight: .medium))
-                        .foregroundStyle(PulseTheme.textMuted)
-                        .padding(.horizontal, 6)
-                        .padding(.bottom, 2)
-
-                        ForEach(state.topCPUConsumers) { proc in
-                            ConsumerRow(
-                                proc: proc,
-                                metricText: String(format: "%.1f%%", proc.cpuPercent),
-                                highlightMetric: proc.cpuPercent > 40
-                            ) {
-                                state.quitProcess(proc)
-                            }
-                        }
-                    }
-                }
+            DetailsSection(page: "cpu", rows: detailRows) {
+                if !state.cpu.cores.isEmpty { CoreLoadView(cores: state.cpu.cores) }
             }
         }
+    }
+
+    private var detailRows: [(label: String, value: String)] {
+        var rows: [(label: String, value: String)] = []
+        if let gpu = state.cpu.gpuPercent { rows.append(("Graphics (GPU)", "\(gpu)%")) }
+        if state.cpu.loadAverages.count == 3 {
+            rows.append(("Load average (1, 5, 15 min)", state.cpu.loadAverages.map { String(format: "%.2f", $0) }.joined(separator: ", ")))
+        }
+        rows.append(("Cooling", state.cpu.thermalLabel))
+        return rows
     }
 
     private func legendRow(color: Color, value: Double, label: String) -> some View {
@@ -164,7 +66,7 @@ struct CPUDetailView: View {
                 .frame(width: 3, height: 22)
             VStack(alignment: .leading, spacing: 0) {
                 Text(String(format: "%.1f%%", value))
-                    .font(.system(size: 12, weight: .bold, design: .rounded))
+                    .font(.system(size: 12, weight: .bold))
                     .monospacedDigit()
                     .foregroundStyle(PulseTheme.textPrimary)
                 Text(label)
@@ -178,14 +80,14 @@ struct CPUDetailView: View {
         guard let c else { return PulseTheme.textSecondary }
         if c >= 85 { return PulseTheme.coral }
         if c >= 70 { return PulseTheme.amber }
-        return PulseTheme.emerald
+        return PulseTheme.textPrimary
     }
 
     private func tempSummary(_ c: Double?) -> String {
-        guard let c else { return "Sensor reading unavailable." }
-        if c >= 85 { return "Running hot under heavy load." }
-        if c >= 70 { return "Warm under active workload." }
-        return "Within ideal working range."
+        guard let c else { return "No sensor reading" }
+        if c >= 85 { return "Hot under heavy load" }
+        if c >= 70 { return "Warm from the current load" }
+        return "Normal"
     }
 }
 
@@ -194,92 +96,96 @@ struct CPUDetailView: View {
 struct BatteryDetailView: View {
     let state: AppState
 
+    private var isHot: Bool { (state.battery.temperatureCelsius ?? 0) >= BatterySnapshot.hotCelsius }
+
+    private var temperatureCaption: String {
+        guard let celsius = state.battery.temperatureCelsius else { return "No sensor reading" }
+        if isHot { return "Too hot, let it cool down" }
+        return celsius >= 35 ? "Warm" : "Normal"
+    }
+
+    /// Where the power comes from, unless the headline already says so.
+    private var powerSource: String? {
+        let battery = state.battery
+        guard battery.isPluggedIn else { return state.batteryStatusText == battery.statusLabel ? nil : battery.statusLabel }
+        if let watts = battery.adapterWatts { return "\(watts) W power adapter" }
+        return state.batteryStatusText == "On power adapter" ? nil : "On power adapter"
+    }
+
+    private var detailRows: [(label: String, value: String)] {
+        let battery = state.battery
+        var rows: [(label: String, value: String)] = [("Charge cycles", "\(battery.cycleCount.formatted()) of \(battery.maxCycleCount.formatted())")]
+        if let capacity = battery.capacityMAh, let design = battery.designCapacityMAh {
+            rows.append(("Capacity", "\(capacity.formatted()) of \(design.formatted()) mAh"))
+        }
+        if let volts = battery.voltage { rows.append(("Voltage", String(format: "%.2f V", volts))) }
+        return rows
+    }
+
+    private var nativeLimitNote: String {
+        let limit = state.chargeLimitPercent
+        if state.limiterEnabled && !state.topUpRequested && state.battery.isPluggedIn && state.battery.percentage > limit {
+            return state.battery.isCharging
+                ? "Limit set to \(limit)%. macOS can take a minute or more to stop charging."
+                : "Not charging. macOS is easing down to \(limit)% with the adapter still connected."
+        }
+        let low = state.nativeChargeLimits.first ?? 80
+        return "Uses the macOS charge limit (\(low)–100% in fixed steps). The adapter stays connected."
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
-            DetailHeader(title: "Battery & Power") {
+            DetailHeader(title: "Battery") {
                 state.navigate(to: .overview)
             }
 
-            HStack(spacing: 16) {
+            HStack(spacing: 18) {
                 SegmentedBatteryRingView(
                     percentage: state.battery.percentage,
-                    accentColor: state.dischargeRequested ? PulseTheme.amber : PulseTheme.emerald
+                    accentColor: state.dischargeRequested ? PulseTheme.amber : (HealthSummary.batteryLevel(state.battery).tint ?? PulseTheme.emerald)
                 )
 
                 VStack(alignment: .leading, spacing: 6) {
-                    Text(state.battery.statusLabel)
+                    Text(state.batteryStatusText)
                         .font(.system(size: 14.5, weight: .bold))
                         .foregroundStyle(PulseTheme.textPrimary)
 
-                    Text(state.battery.isPluggedIn ? "Running from power adapter" : "Running on battery")
-                        .font(.system(size: 11.5))
-                        .foregroundStyle(PulseTheme.textSecondary)
-
-                    VStack(alignment: .leading, spacing: 1) {
-                        Text("\(state.battery.cycleCount) / \(state.battery.maxCycleCount)")
-                            .font(.system(size: 13.5, weight: .bold, design: .rounded))
+                    if let powerSource {
+                        Text(powerSource)
+                            .font(.system(size: 12))
                             .monospacedDigit()
-                            .foregroundStyle(PulseTheme.textPrimary)
-                        Text("charge cycles")
-                            .font(.system(size: 10.5))
                             .foregroundStyle(PulseTheme.textSecondary)
                     }
-                    .padding(.top, 2)
-
-                    let w = state.battery.watts
-                    if abs(w) > 0.2 {
-                        Text(String(format: "%+.1f W live draw", w))
-                            .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                    if let time = state.battery.timeRemainingText {
+                        Text(time)
+                            .font(.system(size: 12))
                             .monospacedDigit()
-                            .foregroundStyle(w >= 0 ? PulseTheme.emerald : PulseTheme.amber)
-                            .padding(.horizontal, 7)
-                            .padding(.vertical, 3)
-                            .background((w >= 0 ? PulseTheme.emerald : PulseTheme.amber).opacity(0.14), in: Capsule())
+                            .foregroundStyle(PulseTheme.textSecondary)
+                    }
+                    if abs(state.battery.watts) > 0.2 {
+                        Text(String(format: state.battery.watts > 0 ? "Charging at %.1f W" : "Using %.1f W", abs(state.battery.watts)))
+                            .font(.system(size: 12))
+                            .monospacedDigit()
+                            .foregroundStyle(PulseTheme.textSecondary)
                     }
                 }
                 Spacer()
             }
             .padding(.vertical, 4)
 
-            // Health + Temperature Cards
             HStack(spacing: 10) {
-                PulseCard {
-                    VStack(alignment: .leading, spacing: 4) {
-                        HStack {
-                            Label("Health", systemImage: "heart.fill")
-                                .font(.system(size: 12, weight: .semibold))
-                                .foregroundStyle(PulseTheme.textPrimary)
-                            Spacer()
-                            Text("\(state.battery.healthPercent)%")
-                                .font(.system(size: 12.5, weight: .bold, design: .rounded))
-                                .monospacedDigit()
-                                .foregroundStyle(state.battery.healthPercent >= 80 ? PulseTheme.emerald : PulseTheme.amber)
-                        }
-                        Text(state.battery.healthPercent >= 80
-                             ? "Battery is in good condition."
-                             : "Capacity is degraded.")
-                            .font(.system(size: 10.5))
-                            .foregroundStyle(PulseTheme.textSecondary)
-                    }
-                }
-
-                PulseCard {
-                    VStack(alignment: .leading, spacing: 4) {
-                        HStack {
-                            Label("Temp", systemImage: "thermometer.medium")
-                                .font(.system(size: 12, weight: .semibold))
-                                .foregroundStyle(PulseTheme.textPrimary)
-                            Spacer()
-                            Text(Formatters.temperature(state.battery.temperatureCelsius, useFahrenheit: state.useFahrenheit))
-                                .font(.system(size: 12.5, weight: .bold, design: .rounded))
-                                .monospacedDigit()
-                                .foregroundStyle(PulseTheme.textPrimary)
-                        }
-                        Text("Within safe thermal range.")
-                            .font(.system(size: 10.5))
-                            .foregroundStyle(PulseTheme.textSecondary)
-                    }
-                }
+                StatTile(
+                    systemImage: "heart", title: "Health",
+                    value: "\(state.battery.healthPercent)%",
+                    valueColor: state.battery.healthPercent >= 80 ? PulseTheme.textPrimary : PulseTheme.amber,
+                    caption: state.battery.healthPercent >= 80 ? "Good condition" : "Holds less than it used to"
+                )
+                StatTile(
+                    systemImage: "thermometer.medium", title: "Temperature",
+                    value: Formatters.temperature(state.battery.temperatureCelsius, useFahrenheit: state.useFahrenheit),
+                    valueColor: isHot ? PulseTheme.amber : PulseTheme.textPrimary,
+                    caption: temperatureCaption
+                )
             }
 
             // Charge Limiter Controls Card
@@ -289,10 +195,16 @@ struct BatteryDetailView: View {
                         get: { state.limiterEnabled },
                         set: { state.setLimiterEnabled($0) }
                     )) {
-                        Text("Charge Limiter (\(state.chargeLimitPercent)%)")
-                            .font(.system(size: 12.5, weight: .semibold))
-                            .monospacedDigit()
-                            .foregroundStyle(PulseTheme.textPrimary)
+                        HStack {
+                            Text("Charge limit")
+                                .font(.system(size: 12.5, weight: .semibold))
+                                .foregroundStyle(PulseTheme.textPrimary)
+                            Spacer()
+                            Text("\(state.chargeLimitPercent)%")
+                                .font(.system(size: 12.5, weight: .medium))
+                                .monospacedDigit()
+                                .foregroundStyle(PulseTheme.textSecondary)
+                        }
                     }
                     .toggleStyle(.switch)
                     .controlSize(.small)
@@ -303,26 +215,29 @@ struct BatteryDetailView: View {
                             set: { state.setChargeLimit($0) }
                         ),
                         currentBatteryPercent: state.battery.percentage,
-                        isEnabled: state.limiterEnabled
+                        isEnabled: state.limiterEnabled,
+                        minVal: state.nativeChargeLimits.first.map { min($0, 95) } ?? 50
                     )
 
                     HStack(spacing: 8) {
-                        PillActionButton(
-                            title: state.dischargeRequested ? "Stop Discharge" : "Discharge to \(state.chargeLimitPercent)%",
-                            systemImage: state.dischargeRequested ? "stop.circle.fill" : "minus.circle",
-                            tint: PulseTheme.amber,
-                            active: state.dischargeRequested,
-                            disabled: !state.helperInstalled || state.battery.percentage <= ChargeGovernorPolicy.safetyFloorPercent
-                        ) {
-                            state.toggleDischarge()
+                        // macOS drains to its own limit by itself, with the adapter still connected.
+                        if !state.usesNativeLimit {
+                            PillActionButton(
+                                title: state.dischargeRequested ? "Stop discharging" : "Discharge to \(state.chargeLimitPercent)%",
+                                tint: PulseTheme.amber,
+                                active: state.dischargeRequested,
+                                disabled: !state.canControlCharging || (!state.dischargeRequested
+                                    && state.battery.percentage <= max(state.chargeLimitPercent, ChargeGovernorPolicy.safetyFloorPercent))
+                            ) {
+                                state.toggleDischarge()
+                            }
                         }
 
                         PillActionButton(
-                            title: state.topUpRequested ? "Cancel Top Up" : "Top Up 100%",
-                            systemImage: state.topUpRequested ? "xmark.circle.fill" : "plus.circle",
+                            title: state.topUpRequested ? "Cancel top up" : "Top up to 100%",
                             tint: PulseTheme.emerald,
                             active: state.topUpRequested,
-                            disabled: !state.helperInstalled
+                            disabled: !state.canControlCharging || (state.usesNativeLimit && !state.limiterEnabled)
                         ) {
                             state.toggleTopUp()
                         }
@@ -337,18 +252,30 @@ struct BatteryDetailView: View {
                                 .font(.system(size: 10.5))
                                 .foregroundStyle(PulseTheme.coral)
                         }
-                    } else if !state.helperInstalled {
+                    } else if state.usesNativeLimit {
+                        HStack(spacing: 6) {
+                            Image(systemName: "info.circle")
+                                .foregroundStyle(PulseTheme.blue)
+                                .font(.system(size: 11))
+                            Text(nativeLimitNote)
+                                .font(.system(size: 10.5))
+                                .foregroundStyle(PulseTheme.textSecondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    } else if !state.canControlCharging {
                         HStack(spacing: 8) {
                             Image(systemName: "bolt.shield")
                                 .foregroundStyle(PulseTheme.amber)
                                 .font(.system(size: 12))
-                            Text(state.helperInstallError ?? "SMC helper required for charge limiting.")
+                            Text(state.helperInstallError ?? (state.helperOutdated
+                                ? "Update the SMC helper to use charge limiting."
+                                : "SMC helper required for charge limiting."))
                                 .font(.system(size: 10.5))
                                 .foregroundStyle(PulseTheme.textSecondary)
                                 .lineLimit(2)
                             Spacer()
                             InlineActionButton(
-                                title: state.isInstallingHelper ? "Installing…" : "Install Helper…",
+                                title: state.isInstallingHelper ? "Installing…" : (state.helperOutdated ? "Update helper…" : "Install helper…"),
                                 tint: PulseTheme.amber,
                                 disabled: state.isInstallingHelper
                             ) {
@@ -358,18 +285,29 @@ struct BatteryDetailView: View {
                         .padding(.horizontal, 8)
                         .padding(.vertical, 6)
                         .background(PulseTheme.amber.opacity(0.09), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    } else if state.limiterDeferredForExternalDisplay && state.limiterEnabled && !state.topUpRequested {
+                        HStack(spacing: 6) {
+                            Image(systemName: "display")
+                                .foregroundStyle(PulseTheme.amber)
+                                .font(.system(size: 11))
+                            Text("Charging continues so your external display stays connected.")
+                                .font(.system(size: 10.5))
+                                .foregroundStyle(PulseTheme.textSecondary)
+                        }
                     } else if state.limiterEnabled && !state.topUpRequested && state.battery.percentage > state.chargeLimitPercent + 1 {
                         HStack(spacing: 6) {
                             Image(systemName: "info.circle")
                                 .foregroundStyle(PulseTheme.blue)
                                 .font(.system(size: 11))
-                            Text("Charged above \(state.chargeLimitPercent)% limit. Click Discharge to drop back down.")
+                            Text("Charged above \(state.chargeLimitPercent)% limit. Use Discharge to drop back down.")
                                 .font(.system(size: 10.5))
                                 .foregroundStyle(PulseTheme.textSecondary)
                         }
                     }
                 }
             }
+
+            DetailsSection(page: "battery", rows: detailRows)
         }
     }
 }
@@ -378,10 +316,11 @@ struct BatteryDetailView: View {
 
 struct StorageDetailView: View {
     let state: AppState
+    @State var isConfirmingEmptyTrash = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
-            DetailHeader(title: "Macintosh HD") {
+            DetailHeader(title: "Storage") {
                 state.navigate(to: .overview)
             }
 
@@ -394,6 +333,15 @@ struct StorageDetailView: View {
                     )
 
                     VStack(alignment: .leading, spacing: 7) {
+                        if state.isRefreshingStorageBreakdown && !state.storage.hasBreakdown {
+                            HStack(spacing: 8) {
+                                ProgressView().controlSize(.small)
+                                Text("Measuring folders…")
+                                    .font(.system(size: 11.5))
+                                    .foregroundStyle(PulseTheme.textSecondary)
+                            }
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                        }
                         ForEach(state.storage.categories) { cat in
                             HStack(spacing: 7) {
                                 Circle()
@@ -405,7 +353,7 @@ struct StorageDetailView: View {
                                     .lineLimit(1)
                                 Spacer()
                                 Text(Formatters.bytes(cat.bytes))
-                                    .font(.system(size: 11.5, weight: .semibold, design: .rounded))
+                                    .font(.system(size: 11.5, weight: .semibold))
                                     .monospacedDigit()
                                     .foregroundStyle(PulseTheme.textPrimary)
                             }
@@ -418,28 +366,35 @@ struct StorageDetailView: View {
                 PulseCard {
                     VStack(alignment: .leading, spacing: 6) {
                         HStack {
-                            Label("Trash", systemImage: "trash")
+                            Label(isConfirmingEmptyTrash ? "Delete forever?" : "Trash", systemImage: "trash")
+                                .labelStyle(CardLabelStyle(showsIcon: !isConfirmingEmptyTrash))
                                 .font(.system(size: 12, weight: .semibold))
                                 .foregroundStyle(PulseTheme.textPrimary)
                             Spacer()
-                            Text(state.storage.trashAccessDenied ? "Locked" : Formatters.bytes(state.storage.trashBytes))
-                                .font(.system(size: 12, weight: .bold, design: .rounded))
+                            Text(state.storage.trashAccessDenied ? "Locked" : state.storage.trashBytes.map(Formatters.bytes) ?? "–")
+                                .font(.system(size: 12, weight: .bold))
                                 .monospacedDigit()
                                 .foregroundStyle(state.storage.trashAccessDenied ? PulseTheme.amber : PulseTheme.textPrimary)
                         }
                         HStack {
                             Spacer()
                             if state.storage.trashAccessDenied {
-                                InlineActionButton(title: "Grant Access", tint: PulseTheme.amber) {
+                                InlineActionButton(title: "Grant access", tint: PulseTheme.amber) {
                                     state.openFullDiskAccessSettings()
+                                }
+                            } else if isConfirmingEmptyTrash {
+                                ConfirmDeleteButtons(compact: true) {
+                                    isConfirmingEmptyTrash = false
+                                    state.emptyTrash()
+                                } onCancel: {
+                                    isConfirmingEmptyTrash = false
                                 }
                             } else {
                                 InlineActionButton(
                                     title: "Empty Trash",
-                                    tint: PulseTheme.amber,
-                                    disabled: state.storage.trashBytes == 0
+                                    disabled: (state.storage.trashBytes ?? 0) == 0
                                 ) {
-                                    state.emptyTrash()
+                                    isConfirmingEmptyTrash = true
                                 }
                             }
                         }
@@ -450,23 +405,48 @@ struct StorageDetailView: View {
                     VStack(alignment: .leading, spacing: 6) {
                         HStack {
                             Label("Junk", systemImage: "sparkles")
+                                .labelStyle(CardLabelStyle())
                                 .font(.system(size: 12, weight: .semibold))
                                 .foregroundStyle(PulseTheme.textPrimary)
                             Spacer()
-                            Text(Formatters.bytes(state.totalReclaimableJunkBytes))
-                                .font(.system(size: 12, weight: .bold, design: .rounded))
+                            Text(state.junkCategories.isEmpty ? "–" : Formatters.bytes(state.totalReclaimableJunkBytes))
+                                .font(.system(size: 12, weight: .bold))
                                 .monospacedDigit()
-                                .foregroundStyle(PulseTheme.emerald)
+                                .foregroundStyle(PulseTheme.textPrimary)
                         }
                         HStack {
                             Spacer()
-                            InlineActionButton(title: "Review & Clean", tint: PulseTheme.emerald) {
+                            InlineActionButton(title: "Review") {
                                 state.navigate(to: .junkCleaner)
                             }
                         }
                     }
                 }
             }
+
+            DetailsSection(page: "storage", rows: detailRows)
+        }
+    }
+
+    private var detailRows: [(label: String, value: String)] {
+        var rows: [(label: String, value: String)] = [
+            ("Used", Formatters.bytes(state.storage.usedBytes)),
+            ("Free right now", Formatters.bytes(state.storage.freeNowBytes)),
+            ("macOS can clear on demand", Formatters.bytes(state.storage.purgeableBytes))
+        ]
+        if let health = state.storage.ssdHealthPercent { rows.append(("SSD health", "\(health)%")) }
+        return rows
+    }
+}
+
+/// Icon and text on one line whatever the icon's height, so neighbouring cards line up.
+private struct CardLabelStyle: LabelStyle {
+    var showsIcon = true
+
+    func makeBody(configuration: Configuration) -> some View {
+        HStack(spacing: 6) {
+            if showsIcon { configuration.icon.frame(width: 15, height: 14) }
+            configuration.title.lineLimit(1)
         }
     }
 }
@@ -487,24 +467,27 @@ struct MemoryDetailView: View {
                     HStack {
                         VStack(alignment: .leading, spacing: 2) {
                             HStack(alignment: .firstTextBaseline, spacing: 6) {
-                                Text("\(Formatters.memoryBytes(state.memory.availableBytes)) Available")
-                                    .font(.system(size: 15, weight: .bold, design: .rounded))
+                                Text("\(Formatters.memoryBytes(state.memory.availableBytes)) free")
+                                    .font(.system(size: 15, weight: .bold))
                                     .monospacedDigit()
                                     .foregroundStyle(PulseTheme.textPrimary)
                                 Text(String(format: "%.0f%% used", state.memory.usedPercent))
-                                    .font(.system(size: 10.5, weight: .semibold, design: .rounded))
+                                    .font(.system(size: 10.5, weight: .semibold))
                                     .monospacedDigit()
-                                    .foregroundStyle(state.memory.usedPercent > 82 ? PulseTheme.coral : PulseTheme.blue)
+                                    .foregroundStyle(PulseTheme.textSecondary)
                             }
-                            Text("of \(Formatters.memoryBytes(state.memory.totalBytes)) unified memory")
+                            Text(state.memory.pressure.label)
                                 .font(.system(size: 11))
-                                .foregroundStyle(PulseTheme.textSecondary)
+                                .foregroundStyle(
+                                    state.memory.pressure == .critical ? PulseTheme.coral
+                                        : state.memory.pressure == .warning ? PulseTheme.amber : PulseTheme.textSecondary
+                                )
                         }
                         Spacer()
                         PillActionButton(
-                            title: state.isPurgingMemory ? "Freeing…" : "Free Up",
-                            tint: PulseTheme.blue,
-                            active: true,
+                            title: state.isPurgingMemory ? "Freeing up…" : "Free up",
+                            tint: PulseTheme.blueText,
+                            active: state.memory.pressure != .normal,
                             disabled: state.isPurgingMemory || !state.helperInstalled
                         ) {
                             state.purgeMemory()
@@ -514,13 +497,13 @@ struct MemoryDetailView: View {
                     // Segmented breakdown bar
                     GeometryReader { geo in
                         let total = max(Double(state.memory.totalBytes), 1)
-                        let appW = geo.size.width * CGFloat(Double(state.memory.appBytes) / total)
-                        let wiredW = geo.size.width * CGFloat(Double(state.memory.wiredBytes) / total)
-                        let compW = geo.size.width * CGFloat(Double(state.memory.compressedBytes) / total)
-                        HStack(spacing: 1.5) {
+                        let appW = (geo.size.width * CGFloat(Double(state.memory.appBytes) / total)).rounded()
+                        let wiredW = (geo.size.width * CGFloat(Double(state.memory.wiredBytes) / total)).rounded()
+                        let compW = (geo.size.width * CGFloat(Double(state.memory.compressedBytes) / total)).rounded()
+                        HStack(spacing: 1) {
                             Rectangle().fill(PulseTheme.blue).frame(width: appW)
-                            Rectangle().fill(PulseTheme.coral).frame(width: wiredW)
-                            Rectangle().fill(PulseTheme.amber).frame(width: compW)
+                            Rectangle().fill(PulseTheme.purple).frame(width: wiredW)
+                            Rectangle().fill(PulseTheme.emerald).frame(width: compW)
                             Spacer(minLength: 0)
                         }
                         .background(Color.white.opacity(0.09))
@@ -530,40 +513,21 @@ struct MemoryDetailView: View {
 
                     HStack(spacing: 12) {
                         memPill("App", state.memory.appBytes, PulseTheme.blue)
-                        memPill("Wired", state.memory.wiredBytes, PulseTheme.coral)
-                        memPill("Compressed", state.memory.compressedBytes, PulseTheme.amber)
+                        memPill("Wired", state.memory.wiredBytes, PulseTheme.purple)
+                        memPill("Compressed", state.memory.compressedBytes, PulseTheme.emerald)
                     }
                 }
             }
 
-            Text("Top Memory Consumers")
-                .font(.system(size: 12.5, weight: .semibold))
-                .foregroundStyle(PulseTheme.textPrimary)
-
-            PulseCard(padding: 8) {
-                if state.topMemoryConsumers.isEmpty {
-                    HStack(spacing: 8) {
-                        ProgressView().controlSize(.small)
-                        Text("Sampling memory usage…")
-                            .font(.system(size: 11.5))
-                            .foregroundStyle(PulseTheme.textSecondary)
-                    }
-                    .frame(maxWidth: .infinity, alignment: .center)
-                    .padding(.vertical, 14)
-                } else {
-                    VStack(spacing: 3) {
-                        ForEach(state.topMemoryConsumers) { proc in
-                            ConsumerRow(
-                                proc: proc,
-                                metricText: Formatters.memoryBytes(proc.memoryBytes),
-                                highlightMetric: proc.memoryBytes > 2_000_000_000
-                            ) {
-                                state.quitProcess(proc)
-                            }
-                        }
-                    }
-                }
+            ProcessListView(title: "Using the most memory", state: state, processes: state.topMemoryConsumers) {
+                (Formatters.memoryBytes($0.memoryBytes), $0.memoryBytes > state.memory.totalBytes / 4)
             }
+
+            DetailsSection(page: "memory", rows: [
+                ("Cached files", Formatters.memoryBytes(state.memory.cachedBytes)),
+                ("Swap used", Formatters.memoryBytes(state.memory.swapUsedBytes)),
+                ("Installed", Formatters.memoryBytes(state.memory.totalBytes))
+            ])
         }
     }
 
@@ -603,21 +567,12 @@ struct NetworkDetailView: View {
                             Text(state.network.interfaceLabel)
                                 .font(.system(size: 13.5, weight: .bold))
                                 .foregroundStyle(PulseTheme.textPrimary)
-                            Text(state.network.connectionType)
+                            Text(connectionSummary)
                                 .font(.system(size: 11))
                                 .foregroundStyle(PulseTheme.textSecondary)
                         }
 
                         Spacer()
-
-                        if let ip = state.network.localIP {
-                            Text(ip)
-                                .font(.system(size: 11, weight: .medium, design: .monospaced))
-                                .foregroundStyle(PulseTheme.textSecondary)
-                                .padding(.horizontal, 8)
-                                .padding(.vertical, 3)
-                                .background(Color.white.opacity(0.07), in: Capsule())
-                        }
                     }
 
                     Divider().opacity(0.16)
@@ -630,19 +585,13 @@ struct NetworkDetailView: View {
                             .font(.system(size: 11))
                             .foregroundStyle(PulseTheme.textSecondary)
                         Spacer()
-                        if let rssi = state.network.rssi {
-                            Text("\(rssi) dBm")
-                                .font(.system(size: 10.5, weight: .medium, design: .monospaced))
-                                .monospacedDigit()
-                                .foregroundStyle(PulseTheme.textMuted)
-                        }
                     }
                 }
             }
 
             // Download & Upload Live Sparkline Cards
             HStack(spacing: 10) {
-                PulseCard(padding: 10) {
+                PulseCard {
                     VStack(alignment: .leading, spacing: 6) {
                         Text("Download")
                             .font(.system(size: 12.5, weight: .semibold))
@@ -654,7 +603,7 @@ struct NetworkDetailView: View {
                                 .foregroundStyle(PulseTheme.textMuted)
                             Spacer()
                             Text(Formatters.speed(state.network.downloadBytesPerSec))
-                                .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                                .font(.system(size: 11, weight: .semibold))
                                 .monospacedDigit()
                                 .foregroundStyle(PulseTheme.blue)
                         }
@@ -662,7 +611,7 @@ struct NetworkDetailView: View {
                     }
                 }
 
-                PulseCard(padding: 10) {
+                PulseCard {
                     VStack(alignment: .leading, spacing: 6) {
                         Text("Upload")
                             .font(.system(size: 12.5, weight: .semibold))
@@ -674,17 +623,17 @@ struct NetworkDetailView: View {
                                 .foregroundStyle(PulseTheme.textMuted)
                             Spacer()
                             Text(Formatters.speed(state.network.uploadBytesPerSec))
-                                .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                                .font(.system(size: 11, weight: .semibold))
                                 .monospacedDigit()
-                                .foregroundStyle(PulseTheme.coral)
+                                .foregroundStyle(PulseTheme.emerald)
                         }
-                        SingleLineSparklineView(values: state.network.uploadHistory, color: PulseTheme.coral)
+                        SingleLineSparklineView(values: state.network.uploadHistory, color: PulseTheme.emerald)
                     }
                 }
             }
 
             // Test Your Connection Section
-            Text("Test Your Connection")
+            Text("Connection speed")
                 .font(.system(size: 12.5, weight: .semibold))
                 .foregroundStyle(PulseTheme.textPrimary)
                 .padding(.top, 2)
@@ -720,7 +669,7 @@ struct NetworkDetailView: View {
 
                     VStack(alignment: .leading, spacing: 6) {
                         if let res = state.speedTestResult {
-                            Text("Latest Speed Test")
+                            Text("Latest result")
                                 .font(.system(size: 12, weight: .semibold))
                                 .foregroundStyle(PulseTheme.textPrimary)
                             HStack(spacing: 12) {
@@ -729,7 +678,7 @@ struct NetworkDetailView: View {
                                         .font(.system(size: 10))
                                         .foregroundStyle(PulseTheme.textMuted)
                                     Text(String(format: "%.0f Mbps", res.downloadMbps))
-                                        .font(.system(size: 13.5, weight: .bold, design: .rounded))
+                                        .font(.system(size: 13.5, weight: .bold))
                                         .monospacedDigit()
                                         .foregroundStyle(PulseTheme.blue)
                                 }
@@ -738,9 +687,9 @@ struct NetworkDetailView: View {
                                         .font(.system(size: 10))
                                         .foregroundStyle(PulseTheme.textMuted)
                                     Text(String(format: "%.0f Mbps", res.uploadMbps))
-                                        .font(.system(size: 13.5, weight: .bold, design: .rounded))
+                                        .font(.system(size: 13.5, weight: .bold))
                                         .monospacedDigit()
-                                        .foregroundStyle(PulseTheme.coral)
+                                        .foregroundStyle(PulseTheme.emerald)
                                 }
                             }
                             if res.latencyMs > 0 {
@@ -750,10 +699,10 @@ struct NetworkDetailView: View {
                                     .foregroundStyle(PulseTheme.textSecondary)
                             }
                         } else {
-                            Text("How it works")
+                            Text("Measure your connection")
                                 .font(.system(size: 12, weight: .semibold))
                                 .foregroundStyle(PulseTheme.textPrimary)
-                            Text("Uses Apple's built-in networkQuality tool to measure real download, upload, and responsiveness.")
+                            Text("Runs Apple's network quality test. It takes about 20 seconds and uses some data.")
                                 .font(.system(size: 11))
                                 .foregroundStyle(PulseTheme.textSecondary)
                                 .fixedSize(horizontal: false, vertical: true)
@@ -762,14 +711,38 @@ struct NetworkDetailView: View {
                     Spacer(minLength: 0)
                 }
             }
+
+            if !detailRows.isEmpty { DetailsSection(page: "network", rows: detailRows) }
         }
     }
 
+    private var detailRows: [(label: String, value: String)] {
+        let network = state.network
+        var rows: [(label: String, value: String)] = []
+        if let channel = network.channel { rows.append(("Channel", channel)) }
+        if let mbps = network.linkSpeedMbps { rows.append(("Link speed", String(format: "%.0f Mbps", mbps))) }
+        if let rssi = network.rssi { rows.append(("Signal", "\(Self.signalQuality(rssi)) (\(rssi) dBm)")) }
+        if let ip = network.localIP { rows.append(("IP address", ip)) }
+        if let router = network.router { rows.append(("Router", router)) }
+        if !network.dnsServers.isEmpty { rows.append(("DNS", network.dnsServers.prefix(2).joined(separator: ", "))) }
+        return rows
+    }
+
+    static func signalQuality(_ rssi: Int) -> String {
+        if rssi >= -60 { return "Strong" }
+        return rssi >= -72 ? "Fair" : "Weak"
+    }
+
+    private var connectionSummary: String {
+        guard state.network.isConnected, let rssi = state.network.rssi else { return state.network.connectionType }
+        return "\(Self.signalQuality(rssi)) signal"
+    }
+
     private var securitySummary: String {
-        if !state.network.isConnected { return "No active network connection." }
+        if !state.network.isConnected { return "No active network connection" }
         if state.network.securityIsStrong {
-            return "Security: Strong (\(state.network.securityLabel))."
+            return "Security: Strong (\(state.network.securityLabel))"
         }
-        return "Security: \(state.network.securityLabel)."
+        return "Security: \(state.network.securityLabel)"
     }
 }

@@ -3,25 +3,27 @@ import SwiftUI
 
 // MARK: - Design Tokens
 
+/// Indigo and the blue-to-green pulse come from the app icon. Amber and coral only ever mean something needs attention.
 enum PulseTheme {
-    static let bgTop = Color(hex: "#1A1430")
-    static let bgMid = Color(hex: "#130F24")
-    static let bgBottom = Color(hex: "#0D0A1A")
+    static let bgTop = Color(hex: "#1B1D31")
+    static let bgBottom = Color(hex: "#121322")
 
-    static let cardFill = Color.white.opacity(0.06)
+    static let cardFill = Color.white.opacity(0.055)
     static let cardHover = Color.white.opacity(0.095)
-    static let cardBorderTop = Color.white.opacity(0.15)
-    static let cardBorderBottom = Color.white.opacity(0.05)
+    static let cardBorder = Color.white.opacity(0.07)
+    static let cardRadius: CGFloat = 13
 
-    static let textPrimary = Color(hex: "#F5F3FF")
-    static let textSecondary = Color(hex: "#B7B0D1")
-    static let textMuted = Color(hex: "#7F789C")
+    static let textPrimary = Color(hex: "#F3F4FA")
+    static let textSecondary = Color(hex: "#B4B8CE")
+    static let textMuted = Color(hex: "#9A9FB8")
 
-    static let emerald = Color(hex: "#2EE59D")
-    static let blue = Color(hex: "#5B8CFF")
-    static let coral = Color(hex: "#FF5A79")
-    static let amber = Color(hex: "#F5C542")
-    static let purple = Color(hex: "#B56BFF")
+    static let emerald = Color(hex: "#3DDBA3")
+    static let blue = Color(hex: "#5C95FF")
+    /// Blue for text on a blue tint, where the plain one is too dark to read easily.
+    static let blueText = Color(hex: "#94B9FF")
+    static let coral = Color(hex: "#FF7480")
+    static let amber = Color(hex: "#F5BF5C")
+    static let purple = Color(hex: "#A08CFF")
 
     static let popoverWidth: CGFloat = 400
 }
@@ -40,14 +42,21 @@ extension Color {
 // MARK: - Formatting Helpers
 
 enum Formatters {
+    /// About three digits, and none after the point for round numbers: 5.42, 38.4, 168, 16.
+    private static func short(_ value: Double) -> String {
+        let text = String(format: value >= 99.95 ? "%.0f" : value >= 9.995 ? "%.1f" : "%.2f", value)
+        guard let point = text.firstIndex(of: "."), text[point...].dropFirst().allSatisfy({ $0 == "0" }) else { return text }
+        return String(text[..<point])
+    }
+
     static func bytes(_ count: UInt64) -> String {
         let gb = Double(count) / 1_000_000_000.0
         if gb >= 1.0 {
-            return String(format: "%.2f GB", gb)
+            return "\(short(gb)) GB"
         }
         let mb = Double(count) / 1_000_000.0
         if mb >= 1.0 {
-            return String(format: "%.1f MB", mb)
+            return "\(short(mb)) MB"
         }
         let kb = Double(count) / 1_000.0
         if kb >= 1.0 {
@@ -59,10 +68,16 @@ enum Formatters {
     static func memoryBytes(_ count: UInt64) -> String {
         let gib = Double(count) / 1_073_741_824.0
         if gib >= 1.0 {
-            return String(format: "%.2f GB", gib)
+            return "\(short(gib)) GB"
         }
         let mib = Double(count) / 1_048_576.0
         return String(format: "%.0f MB", mib)
+    }
+
+    /// "5.42 GB" as its number and unit, so they can be styled apart.
+    static func split(_ text: String) -> (value: String, unit: String) {
+        let parts = text.split(separator: " ", maxSplits: 1)
+        return parts.count == 2 ? (String(parts[0]), String(parts[1])) : (text, "")
     }
 
     static func speed(_ bytesPerSec: Double) -> String {
@@ -107,23 +122,14 @@ struct PulseCard<Content: View>: View {
             .padding(padding)
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(
-                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                RoundedRectangle(cornerRadius: PulseTheme.cardRadius, style: .continuous)
                     .fill(hovering && isClickable ? PulseTheme.cardHover : PulseTheme.cardFill)
             )
             .overlay(
-                RoundedRectangle(cornerRadius: 16, style: .continuous)
-                    .stroke(
-                        LinearGradient(
-                            colors: [
-                                hovering && isClickable ? Color.white.opacity(0.22) : PulseTheme.cardBorderTop,
-                                PulseTheme.cardBorderBottom
-                            ],
-                            startPoint: .top,
-                            endPoint: .bottom
-                        ),
-                        lineWidth: 1
-                    )
+                RoundedRectangle(cornerRadius: PulseTheme.cardRadius, style: .continuous)
+                    .strokeBorder(PulseTheme.cardBorder, lineWidth: 1)
             )
+            .contentShape(Rectangle())
             .animation(.easeOut(duration: 0.14), value: hovering)
             .onHover { isInside in
                 if isClickable { hovering = isInside }
@@ -179,10 +185,6 @@ struct PillActionButton: View {
                             : Color.white.opacity(hovering && !disabled ? 0.13 : 0.075)
                     )
             )
-            .overlay(
-                Capsule()
-                    .stroke(active ? tint.opacity(0.45) : Color.white.opacity(0.09), lineWidth: 0.8)
-            )
         }
         .buttonStyle(.plain)
         .disabled(disabled)
@@ -193,6 +195,7 @@ struct PillActionButton: View {
 struct InlineActionButton: View {
     let title: String
     var tint: Color = PulseTheme.textPrimary
+    var active: Bool = false
     var disabled: Bool = false
     let action: () -> Void
     @State private var hovering = false
@@ -200,12 +203,14 @@ struct InlineActionButton: View {
     var body: some View {
         Button(action: action) {
             Text(title)
-                .font(.system(size: 11, weight: .semibold))
-                .foregroundStyle(disabled ? PulseTheme.textMuted : (hovering ? tint : tint.opacity(0.88)))
+                .lineLimit(1)
+                .fixedSize()
+                .font(.system(size: 11, weight: .medium))
+                .foregroundStyle(disabled ? PulseTheme.textMuted : (hovering || active ? tint : tint.opacity(0.88)))
                 .padding(.horizontal, 7)
                 .padding(.vertical, 3)
                 .background(
-                    Capsule().fill(hovering && !disabled ? tint.opacity(0.15) : Color.white.opacity(0.06))
+                    Capsule().fill(active || (hovering && !disabled) ? tint.opacity(hovering ? 0.26 : 0.18) : Color.white.opacity(0.06))
                 )
         }
         .buttonStyle(.plain)
@@ -214,14 +219,69 @@ struct InlineActionButton: View {
     }
 }
 
+/// Delete and Cancel for an inline confirmation. Delete ignores clicks at first, so that a double-click on
+/// the button this replaces can't confirm by itself.
+struct ConfirmDeleteButtons: View {
+    var compact = false
+    let onDelete: () -> Void
+    let onCancel: () -> Void
+    @State private var isArmed = false
+
+    var body: some View {
+        HStack(spacing: 8) {
+            Group {
+                if compact {
+                    InlineActionButton(title: "Delete", tint: PulseTheme.coral, active: true, action: onDelete)
+                } else {
+                    PillActionButton(title: "Delete", tint: PulseTheme.coral, active: true, action: onDelete)
+                }
+            }
+            .allowsHitTesting(isArmed)
+            if compact {
+                InlineActionButton(title: "Cancel", action: onCancel)
+            } else {
+                PillActionButton(title: "Cancel", action: onCancel)
+            }
+        }
+        .task {
+            try? await Task.sleep(for: .seconds(max(0.6, NSEvent.doubleClickInterval)))
+            isArmed = true
+        }
+    }
+}
+
 struct ChargeLimitSlider: View {
     @Binding var value: Int
     let currentBatteryPercent: Int
     let isEnabled: Bool
-    private let minVal = 50
+    /// macOS only accepts limits from 80%, the helper from 50%.
+    var minVal = 50
     private let maxVal = 100
 
     var body: some View {
+        VStack(spacing: 2) {
+            slider
+            HStack {
+                Text("\(minVal)%")
+                Spacer()
+                Text("\(maxVal)%")
+            }
+            .font(.system(size: 10))
+            .monospacedDigit()
+            .foregroundStyle(PulseTheme.textMuted)
+            .padding(.horizontal, 6)
+        }
+        .opacity(isEnabled ? 1.0 : 0.55)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("Charge limit")
+        .accessibilityValue("\(value)%")
+        .accessibilityAdjustableAction { direction in
+            guard isEnabled else { return }
+            value = min(maxVal, max(minVal, value + (direction == .increment ? 5 : -5)))
+        }
+    }
+
+    private var slider: some View {
         GeometryReader { geo in
             let trackWidth = max(1, geo.size.width - 16)
             let progress = CGFloat(value - minVal) / CGFloat(maxVal - minVal)
@@ -284,37 +344,29 @@ struct ChargeLimitSlider: View {
             )
         }
         .frame(height: 20)
-        .opacity(isEnabled ? 1.0 : 0.55)
     }
 }
 
 struct DetailHeader: View {
     let title: String
+    var subtitle: String? = nil
     let onBack: () -> Void
-    @State private var hovering = false
 
     var body: some View {
         HStack(spacing: 10) {
-            Button(action: onBack) {
-                HStack(spacing: 4) {
-                    Image(systemName: "chevron.left")
-                        .font(.system(size: 11, weight: .bold))
-                    Text("Overview")
-                        .font(.system(size: 11.5, weight: .semibold))
-                }
-                .foregroundStyle(hovering ? PulseTheme.textPrimary : PulseTheme.textSecondary)
-                .padding(.horizontal, 9)
-                .padding(.vertical, 5)
-                .background(Color.white.opacity(hovering ? 0.14 : 0.08), in: Capsule())
-            }
-            .buttonStyle(.plain)
-            .onHover { hovering = $0 }
-
+            IconButton(systemImage: "chevron.left", label: "Back to overview", action: onBack)
+                .keyboardShortcut(.cancelAction)
             Text(title)
-                .font(.system(size: 15, weight: .semibold))
+                .font(.system(size: 16, weight: .semibold))
                 .foregroundStyle(PulseTheme.textPrimary)
-
+                .accessibilityAddTraits(.isHeader)
             Spacer()
+            if let subtitle {
+                Text(subtitle)
+                    .font(.system(size: 12))
+                    .foregroundStyle(PulseTheme.textSecondary)
+                    .padding(.trailing, 2)
+            }
         }
         .padding(.bottom, 2)
     }
@@ -334,18 +386,13 @@ struct CPUSparklineView: View {
                 grid.move(to: CGPoint(x: 0, y: y))
                 grid.addLine(to: CGPoint(x: size.width, y: y))
             }
-            for i in 1..<8 {
-                let x = size.width * CGFloat(i) / 8.0
-                grid.move(to: CGPoint(x: x, y: 0))
-                grid.addLine(to: CGPoint(x: x, y: size.height))
-            }
             ctx.stroke(grid, with: .color(Color.white.opacity(0.055)), lineWidth: 0.65)
 
             let pts = samples.isEmpty ? [CPUSample(user: 0, system: 0)] : samples
             let count = max(pts.count - 1, 1)
 
             func point(at idx: Int, val: Double) -> CGPoint {
-                let x = size.width * CGFloat(idx) / CGFloat(count)
+                let x = (size.width - 6) * CGFloat(idx) / CGFloat(count)
                 let clamped = min(100, max(0, val))
                 let y = size.height * (1.0 - CGFloat(clamped) / 100.0)
                 return CGPoint(x: x, y: y)
@@ -366,12 +413,12 @@ struct CPUSparklineView: View {
             }
 
             var totalArea = totalLine
-            totalArea.addLine(to: CGPoint(x: size.width, y: size.height))
+            totalArea.addLine(to: CGPoint(x: size.width - 6, y: size.height))
             totalArea.addLine(to: CGPoint(x: 0, y: size.height))
             totalArea.closeSubpath()
 
             var sysArea = sysLine
-            sysArea.addLine(to: CGPoint(x: size.width, y: size.height))
+            sysArea.addLine(to: CGPoint(x: size.width - 6, y: size.height))
             sysArea.addLine(to: CGPoint(x: 0, y: size.height))
             sysArea.closeSubpath()
 
@@ -388,21 +435,22 @@ struct CPUSparklineView: View {
             ctx.fill(
                 sysArea,
                 with: .linearGradient(
-                    Gradient(colors: [PulseTheme.coral.opacity(0.34), PulseTheme.coral.opacity(0.02)]),
+                    Gradient(colors: [PulseTheme.purple.opacity(0.34), PulseTheme.purple.opacity(0.02)]),
                     startPoint: CGPoint(x: 0, y: 0),
                     endPoint: CGPoint(x: 0, y: size.height)
                 )
             )
-            ctx.stroke(sysLine, with: .color(PulseTheme.coral), lineWidth: 1.5)
+            ctx.stroke(sysLine, with: .color(PulseTheme.purple), lineWidth: 1.5)
 
             if let last = pts.last {
                 let ptTotal = point(at: pts.count - 1, val: last.total)
                 let ptSys = point(at: pts.count - 1, val: last.system)
                 ctx.fill(Path(ellipseIn: CGRect(x: ptTotal.x - 3, y: ptTotal.y - 3, width: 6, height: 6)), with: .color(PulseTheme.blue))
-                ctx.fill(Path(ellipseIn: CGRect(x: ptSys.x - 2.5, y: ptSys.y - 2.5, width: 5, height: 5)), with: .color(PulseTheme.coral))
+                ctx.fill(Path(ellipseIn: CGRect(x: ptSys.x - 2.5, y: ptSys.y - 2.5, width: 5, height: 5)), with: .color(PulseTheme.purple))
             }
         }
-        .background(Color.black.opacity(0.24), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .background(Color.black.opacity(0.24))
+        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
         .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(Color.white.opacity(0.09), lineWidth: 1))
     }
 }
@@ -419,9 +467,10 @@ struct SingleLineSparklineView: View {
             let padTop: CGFloat = 6
             let padBottom: CGFloat = 4
             let usableH = max(1, size.height - padTop - padBottom)
+            let usableW = size.width - 3 // Room for the end dot
 
             func point(at idx: Int, val: Double) -> CGPoint {
-                let x = size.width * CGFloat(idx) / CGFloat(count)
+                let x = usableW * CGFloat(idx) / CGFloat(count)
                 let norm = min(1.0, max(0.0, val / maxVal))
                 let y = size.height - padBottom - usableH * CGFloat(norm)
                 return CGPoint(x: x, y: y)
@@ -434,7 +483,7 @@ struct SingleLineSparklineView: View {
             }
 
             var area = line
-            area.addLine(to: CGPoint(x: size.width, y: size.height))
+            area.addLine(to: CGPoint(x: usableW, y: size.height))
             area.addLine(to: CGPoint(x: 0, y: size.height))
             area.closeSubpath()
 
@@ -481,15 +530,14 @@ struct SegmentedBatteryRingView: View {
                     ctx.fill(seg, with: .color(isLit ? accentColor : Color.white.opacity(0.09)))
                 }
             }
-            .shadow(color: accentColor.opacity(0.28), radius: 8, x: 0, y: 2)
 
             HStack(alignment: .firstTextBaseline, spacing: 2) {
                 Text("\(percentage)")
-                    .font(.system(size: 32, weight: .bold, design: .rounded))
+                    .font(.system(size: 32, weight: .bold))
                     .monospacedDigit()
                     .foregroundStyle(PulseTheme.textPrimary)
                 Text("%")
-                    .font(.system(size: 16, weight: .semibold, design: .rounded))
+                    .font(.system(size: 16, weight: .semibold))
                     .foregroundStyle(PulseTheme.textSecondary)
             }
         }
@@ -515,6 +563,19 @@ struct StorageDonutView: View {
 
                 guard totalBytes > 0 else { return }
                 var startDeg = -90.0
+                if categories.isEmpty, totalBytes > availableBytes {
+                    // Breakdown still being measured: show used space without splitting it up.
+                    let used = Double(totalBytes - availableBytes) / Double(totalBytes)
+                    var arc = Path()
+                    arc.addArc(
+                        center: center,
+                        radius: radius,
+                        startAngle: .degrees(startDeg),
+                        endAngle: .degrees(startDeg + used * 360.0),
+                        clockwise: false
+                    )
+                    ctx.stroke(arc, with: .color(PulseTheme.textMuted), style: StrokeStyle(lineWidth: lineWidth, lineCap: .butt))
+                }
                 for cat in categories {
                     let frac = Double(cat.bytes) / Double(totalBytes)
                     let sweep = frac * 360.0
@@ -534,9 +595,9 @@ struct StorageDonutView: View {
 
             VStack(spacing: 1) {
                 Text(Formatters.bytes(availableBytes))
-                    .font(.system(size: 15.5, weight: .bold, design: .rounded))
+                    .font(.system(size: 15.5, weight: .bold))
                     .monospacedDigit()
-                    .foregroundStyle(PulseTheme.amber)
+                    .foregroundStyle(PulseTheme.textPrimary)
                 Text("of \(Formatters.bytes(totalBytes))")
                     .font(.system(size: 10))
                     .monospacedDigit()

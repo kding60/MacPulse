@@ -14,15 +14,18 @@ struct StorageSnapshot: Equatable, Sendable {
     let totalBytes: UInt64
     let availableBytes: UInt64
     let usedBytes: UInt64
-    let trashBytes: UInt64
-    let trashAccessDenied: Bool
+    var trashBytes: UInt64? // nil until measured
+    var trashAccessDenied: Bool
     let ssdHealthPercent: Int?
     let ssdTempCelsius: Double?
     let categories: [StorageCategory]
     let hasBreakdown: Bool
+    /// Free without macOS clearing anything; `availableBytes` also counts what it can clear on demand.
+    var freeNowBytes: UInt64 = 0
+    var purgeableBytes: UInt64 { availableBytes > freeNowBytes ? availableBytes - freeNowBytes : 0 }
 
     static let empty = StorageSnapshot(
-        totalBytes: 0, availableBytes: 0, usedBytes: 0, trashBytes: 0,
+        totalBytes: 0, availableBytes: 0, usedBytes: 0, trashBytes: nil,
         trashAccessDenied: false, ssdHealthPercent: nil, ssdTempCelsius: nil,
         categories: [], hasBreakdown: false
     )
@@ -42,7 +45,7 @@ struct JunkCategory: Identifiable, Sendable {
 final class StorageCleanerService: @unchecked Sendable {
     private let fm = FileManager.default
 
-    /// Protected or separately-managed entries inside ~/Library/Caches that must not be swept by generic User App Caches.
+    /// Protected or separately-managed entries inside ~/Library/Caches that must not be swept by the generic app caches.
     private static let protectedCachePrefixes = [
         "com.apple.",
         "CloudKit",
@@ -56,6 +59,10 @@ final class StorageCleanerService: @unchecked Sendable {
         "pip",
         "ms-playwright"
     ]
+
+    static func isCrashReportFolder(name: String) -> Bool {
+        name == "CrashReporter" || name.hasPrefix("DiagnosticReports")
+    }
 
     static func isSafeCacheEntry(name: String) -> Bool {
         if name.isEmpty || name == "." || name == ".." { return false }
@@ -88,49 +95,39 @@ final class StorageCleanerService: @unchecked Sendable {
             ssdHealthPercent: previous.ssdHealthPercent,
             ssdTempCelsius: previous.ssdTempCelsius,
             categories: previous.categories,
-            hasBreakdown: previous.hasBreakdown
+            hasBreakdown: previous.hasBreakdown,
+            freeNowBytes: UInt64(max(0, values?.volumeAvailableCapacity ?? 0))
         )
     }
 
-    /// Full directory breakdown + Trash sizing (only invoked when opening StorageDetailView).
-    func collectStorageOverview() -> StorageSnapshot {
+    /// Full directory breakdown (only invoked when opening StorageDetailView).
+    func collectStorageOverview(trash: (bytes: UInt64, accessDenied: Bool)) -> StorageSnapshot {
         let base = collectVolumeCapacity(preserving: .empty)
         let total = base.totalBytes
         let available = base.availableBytes
         let used = base.usedBytes
 
         let home = fm.homeDirectoryForCurrentUser
-        let trashURL = home.appendingPathComponent(".Trash")
-        let trashAccessDenied: Bool
-        let trashBytes: UInt64
-        do {
-            let entries = try fm.contentsOfDirectory(at: trashURL, includingPropertiesForKeys: nil, options: [])
-            trashAccessDenied = false
-            trashBytes = entries.reduce(UInt64(0)) { $0 + directorySize($1, maxDepth: 12) }
-        } catch {
-            trashAccessDenied = true
-            trashBytes = 0
-        }
 
-        let appsBytes = directorySize(URL(fileURLWithPath: "/Applications"), maxDepth: 3)
-        let docsBytes = directorySize(home.appendingPathComponent("Documents"), maxDepth: 4)
-            + directorySize(home.appendingPathComponent("Desktop"), maxDepth: 3)
-        let downloadsBytes = directorySize(home.appendingPathComponent("Downloads"), maxDepth: 3)
-        let mediaBytes = directorySize(home.appendingPathComponent("Movies"), maxDepth: 3)
-            + directorySize(home.appendingPathComponent("Pictures"), maxDepth: 3)
-            + directorySize(home.appendingPathComponent("Music"), maxDepth: 3)
-        let devBytes = directorySize(home.appendingPathComponent("Library/Developer"), maxDepth: 3)
+        let appsBytes = directorySize(URL(fileURLWithPath: "/Applications"))
+        let docsBytes = directorySize(home.appendingPathComponent("Documents"))
+            + directorySize(home.appendingPathComponent("Desktop"))
+        let downloadsBytes = directorySize(home.appendingPathComponent("Downloads"))
+        let mediaBytes = directorySize(home.appendingPathComponent("Movies"))
+            + directorySize(home.appendingPathComponent("Pictures"))
+            + directorySize(home.appendingPathComponent("Music"))
+        let devBytes = directorySize(home.appendingPathComponent("Library/Developer"))
 
         let accounted = appsBytes + docsBytes + downloadsBytes + mediaBytes + devBytes
         let otherBytes = used > accounted ? (used - accounted) : 0
 
         let categories: [StorageCategory] = [
-            StorageCategory(id: "apps", name: "Applications", bytes: appsBytes, colorHex: "#FF5A79"),
-            StorageCategory(id: "docs", name: "Documents", bytes: docsBytes, colorHex: "#5B8CFF"),
-            StorageCategory(id: "media", name: "Media", bytes: mediaBytes, colorHex: "#2EE59D"),
-            StorageCategory(id: "downloads", name: "Downloads", bytes: downloadsBytes, colorHex: "#F5C542"),
-            StorageCategory(id: "dev", name: "Developer", bytes: devBytes, colorHex: "#B56BFF"),
-            StorageCategory(id: "other", name: "System & Other", bytes: otherBytes, colorHex: "#D8D6E8")
+            StorageCategory(id: "apps", name: "Applications", bytes: appsBytes, colorHex: "#5C95FF"),
+            StorageCategory(id: "docs", name: "Documents", bytes: docsBytes, colorHex: "#56C7DE"),
+            StorageCategory(id: "media", name: "Media", bytes: mediaBytes, colorHex: "#3DDBA3"),
+            StorageCategory(id: "downloads", name: "Downloads", bytes: downloadsBytes, colorHex: "#D3A6FF"),
+            StorageCategory(id: "dev", name: "Developer", bytes: devBytes, colorHex: "#A08CFF"),
+            StorageCategory(id: "other", name: "System and other", bytes: otherBytes, colorHex: "#7B80A0")
         ].filter { $0.bytes > 0 }
 
         let smart = readNVMeSMART()
@@ -139,27 +136,36 @@ final class StorageCleanerService: @unchecked Sendable {
             totalBytes: total,
             availableBytes: available,
             usedBytes: used,
-            trashBytes: trashBytes,
-            trashAccessDenied: trashAccessDenied,
+            trashBytes: trash.bytes,
+            trashAccessDenied: trash.accessDenied,
             ssdHealthPercent: smart.health,
             ssdTempCelsius: smart.tempC,
             categories: categories,
-            hasBreakdown: true
+            hasBreakdown: true,
+            freeNowBytes: base.freeNowBytes
         )
+    }
+
+    func measureTrash() -> (bytes: UInt64, accessDenied: Bool) {
+        let trashURL = fm.homeDirectoryForCurrentUser.appendingPathComponent(".Trash")
+        guard let entries = try? fm.contentsOfDirectory(at: trashURL, includingPropertiesForKeys: nil, options: []) else {
+            return (0, true)
+        }
+        return (entries.reduce(UInt64(0)) { $0 + directorySize($1) }, false)
     }
 
     func scanJunkCategories() -> [JunkCategory] {
         let home = fm.homeDirectoryForCurrentUser
         var items: [JunkCategory] = []
 
-        // 1. User App Caches (excluding protected Apple system caches)
+        // 1. App caches (excluding protected Apple system caches)
         let cachesDir = home.appendingPathComponent("Library/Caches")
         if let entries = try? fm.contentsOfDirectory(at: cachesDir, includingPropertiesForKeys: nil, options: []) {
             let safeEntries = entries.filter { Self.isSafeCacheEntry(name: $0.lastPathComponent) }
             let total = safeEntries.reduce(UInt64(0)) { $0 + directorySize($1) }
             items.append(JunkCategory(
                 id: "user_caches",
-                name: "User App Caches",
+                name: "App caches",
                 subtitle: "~/Library/Caches (non-Apple)",
                 paths: safeEntries,
                 bytes: total,
@@ -167,14 +173,15 @@ final class StorageCleanerService: @unchecked Sendable {
             ))
         }
 
-        // 2. User Logs
+        // 2. User Logs (keeping crash reports, which are not regenerable)
         let logsDir = home.appendingPathComponent("Library/Logs")
-        if let entries = try? fm.contentsOfDirectory(at: logsDir, includingPropertiesForKeys: nil, options: []) {
+        if let entries = try? fm.contentsOfDirectory(at: logsDir, includingPropertiesForKeys: nil, options: [])
+            .filter({ !Self.isCrashReportFolder(name: $0.lastPathComponent) }) {
             let total = entries.reduce(UInt64(0)) { $0 + directorySize($1) }
             items.append(JunkCategory(
                 id: "user_logs",
-                name: "Application Logs",
-                subtitle: "~/Library/Logs",
+                name: "App logs",
+                subtitle: "~/Library/Logs (keeps crash reports)",
                 paths: entries,
                 bytes: total,
                 isSelected: true
@@ -188,19 +195,19 @@ final class StorageCleanerService: @unchecked Sendable {
             items.append(JunkCategory(
                 id: "trash",
                 name: "Trash",
-                subtitle: "~/.Trash",
+                subtitle: "Your deleted files, not regenerable",
                 paths: entries,
                 bytes: total,
-                isSelected: true
+                isSelected: false
             ))
         }
 
         // 4. Optional Developer Caches (only shown if present on disk)
         let devTargets: [(id: String, name: String, relPath: String)] = [
             ("xcode_dd", "Xcode DerivedData", "Library/Developer/Xcode/DerivedData"),
-            ("homebrew", "Homebrew Cache", "Library/Caches/Homebrew"),
-            ("npm", "npm Cache", ".npm/_cacache"),
-            ("pip", "pip Cache", "Library/Caches/pip")
+            ("homebrew", "Homebrew cache", "Library/Caches/Homebrew"),
+            ("npm", "npm cache", ".npm/_cacache"),
+            ("pip", "pip cache", "Library/Caches/pip")
         ]
 
         for target in devTargets {
@@ -257,33 +264,27 @@ final class StorageCleanerService: @unchecked Sendable {
 
     // MARK: - Helpers
 
-    func directorySize(_ url: URL, maxDepth: Int = 8) -> UInt64 {
-        var isDir: ObjCBool = false
-        guard fm.fileExists(atPath: url.path, isDirectory: &isDir) else { return 0 }
-        if !isDir.boolValue {
-            let vals = try? url.resourceValues(forKeys: [.totalFileAllocatedSizeKey, .fileSizeKey])
-            return UInt64(vals?.totalFileAllocatedSize ?? vals?.fileSize ?? 0)
-        }
-        guard maxDepth > 0 else { return 0 }
-        var total: UInt64 = 0
-        let keys: [URLResourceKey] = [.totalFileAllocatedSizeKey, .fileSizeKey, .isRegularFileKey, .isSymbolicLinkKey]
-        let keySet = Set(keys)
-        guard let enumerator = fm.enumerator(
-            at: url,
-            includingPropertiesForKeys: keys,
-            options: [],
-            errorHandler: nil
-        ) else { return 0 }
+    /// Allocated size of a file or a whole directory tree, counting hard-linked files once.
+    /// Does not follow symlinks, cross volumes, or download iCloud files.
+    /// Can take several seconds for large trees: keep it off the telemetry queue.
+    func directorySize(_ url: URL) -> UInt64 {
+        guard let path = strdup(url.path) else { return 0 }
+        defer { free(path) }
+        var argv: [UnsafeMutablePointer<CChar>?] = [path, nil]
+        guard let stream = fts_open(&argv, FTS_PHYSICAL | FTS_NOCHDIR | FTS_XDEV, nil) else { return 0 }
+        defer { fts_close(stream) }
 
-        for case let fileURL as URL in enumerator {
-            if enumerator.level > maxDepth {
-                enumerator.skipDescendants()
-                continue
-            }
-            guard let vals = try? fileURL.resourceValues(forKeys: keySet),
-                  vals.isSymbolicLink != true,
-                  vals.isRegularFile == true else { continue }
-            total += UInt64(vals.totalFileAllocatedSize ?? vals.fileSize ?? 0)
+        // Listing a folder that lives only in iCloud would otherwise fetch it.
+        let icloudPolicy = getiopolicy_np(IOPOL_TYPE_VFS_MATERIALIZE_DATALESS_FILES, IOPOL_SCOPE_THREAD)
+        setiopolicy_np(IOPOL_TYPE_VFS_MATERIALIZE_DATALESS_FILES, IOPOL_SCOPE_THREAD, IOPOL_MATERIALIZE_DATALESS_FILES_OFF)
+        defer { setiopolicy_np(IOPOL_TYPE_VFS_MATERIALIZE_DATALESS_FILES, IOPOL_SCOPE_THREAD, max(0, icloudPolicy)) }
+
+        var seenHardLinks = Set<UInt64>() // inodes; FTS_XDEV keeps us on one volume
+        var total: UInt64 = 0
+        while let entry = fts_read(stream) {
+            guard entry.pointee.fts_info == UInt16(FTS_F), let info = entry.pointee.fts_statp else { continue }
+            if info.pointee.st_nlink > 1, !seenHardLinks.insert(UInt64(info.pointee.st_ino)).inserted { continue }
+            total += UInt64(info.pointee.st_blocks) * 512
         }
         return total
     }

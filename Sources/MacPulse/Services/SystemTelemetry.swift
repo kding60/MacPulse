@@ -4,6 +4,7 @@ import Darwin
 import Foundation
 import IOBluetooth
 import IOKit
+import SystemConfiguration
 
 // MARK: - Telemetry Models
 
@@ -12,6 +13,12 @@ struct CPUSample: Equatable, Sendable {
     let system: Double
     var total: Double { min(100, user + system) }
     var available: Double { max(0, 100 - total) }
+}
+
+struct CoreLoad: Identifiable, Equatable, Sendable {
+    let id: Int
+    let percent: Double
+    let isEfficiency: Bool
 }
 
 struct CPUSnapshot: Equatable, Sendable {
@@ -23,12 +30,50 @@ struct CPUSnapshot: Equatable, Sendable {
     let temperatureCelsius: Double?
     let uptimeSeconds: TimeInterval
     let history: [CPUSample]
+    var thermalState: ProcessInfo.ThermalState = .nominal
+    // Read only while the CPU page is open
+    var cores: [CoreLoad] = []
+    var loadAverages: [Double] = []
+    var gpuPercent: Int?
+
+    var isThrottledByHeat: Bool { thermalState == .serious || thermalState == .critical }
+
+    var thermalLabel: String {
+        switch thermalState {
+        case .nominal: "Normal"
+        case .fair: "Slightly warm"
+        case .serious: "Slowed down by heat"
+        case .critical: "Slowed down a lot by heat"
+        @unknown default: "Unknown"
+        }
+    }
 
     static let empty = CPUSnapshot(
         chipName: "Apple Silicon",
         userPercent: 0, systemPercent: 0, totalPercent: 0, availablePercent: 100,
         temperatureCelsius: nil, uptimeSeconds: 0, history: []
     )
+}
+
+/// macOS's own verdict, which says more than free memory: a healthy Mac keeps its memory full.
+enum MemoryPressure: Equatable, Sendable {
+    case normal, warning, critical
+
+    var label: String {
+        switch self {
+        case .normal: "Normal pressure"
+        case .warning: "Raised pressure"
+        case .critical: "High pressure"
+        }
+    }
+
+    var level: HealthSummary.Level {
+        switch self {
+        case .normal: .good
+        case .warning: .warning
+        case .critical: .critical
+        }
+    }
 }
 
 struct MemorySnapshot: Equatable, Sendable {
@@ -38,6 +83,9 @@ struct MemorySnapshot: Equatable, Sendable {
     let wiredBytes: UInt64
     let compressedBytes: UInt64
     let usedPercent: Double
+    var pressure: MemoryPressure = .normal
+    var cachedBytes: UInt64 = 0
+    var swapUsedBytes: UInt64 = 0
 
     static let empty = MemorySnapshot(
         totalBytes: 0, availableBytes: 0, appBytes: 0,
@@ -59,6 +107,11 @@ struct NetworkSnapshot: Equatable, Sendable {
     let totalUploadBytes: UInt64
     let downloadHistory: [Double]
     let uploadHistory: [Double]
+    // Read only while the Network page is open
+    var channel: String?
+    var linkSpeedMbps: Double?
+    var router: String?
+    var dnsServers: [String] = []
 
     static let empty = NetworkSnapshot(
         isConnected: false, interfaceLabel: "No Internet", connectionType: "Disconnected",
@@ -90,6 +143,18 @@ struct ProcessConsumer: Identifiable, Equatable, Sendable {
     let bundleIdentifier: String?
     let appBundlePath: String?
     let isApp: Bool
+    var canQuit = false
+
+    /// Only real apps. Quitting background services, the Dock, Finder or the login window disrupts the whole session.
+    static func isSafeToQuit(policy: NSApplication.ActivationPolicy?, bundlePath: String?) -> Bool {
+        guard let bundlePath, bundlePath.hasSuffix(".app"),
+              !bundlePath.hasPrefix("/System/Library/CoreServices/") else { return false }
+        switch policy {
+        case .regular: return true
+        case .accessory: return !["/System/", "/Library/Apple/", "/usr/"].contains { bundlePath.hasPrefix($0) }
+        default: return false
+        }
+    }
 }
 
 // MARK: - Apple Silicon Thermal Sensor (IOHID Dynamic Bridge)
@@ -184,8 +249,11 @@ final class SystemTelemetryCollector: @unchecked Sendable {
 
     private var prevCPUTicks: (user: UInt64, system: UInt64, idle: UInt64, nice: UInt64)?
     private var cpuHistory: [CPUSample] = []
+    private var prevCoreTicks: [(busy: UInt32, total: UInt32)] = []
+    private lazy var efficiencyCores = Self.readEfficiencyCores()
 
-    private var prevNetBytes: (inBytes: UInt64, outBytes: UInt64, timestamp: Date)?
+    typealias ByteCounts = (received: UInt64, sent: UInt64)
+    private var prevNetBytes: (counts: [String: ByteCounts], timestamp: Date)?
     private var downloadHistory: [Double] = []
     private var uploadHistory: [Double] = []
 
@@ -207,7 +275,7 @@ final class SystemTelemetryCollector: @unchecked Sendable {
         return String(decoding: bytes, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    func collectCPU() -> CPUSnapshot {
+    func collectCPU(includeDetails: Bool = false) -> CPUSnapshot {
         var load = host_cpu_load_info()
         var count = mach_msg_type_number_t(MemoryLayout<host_cpu_load_info_data_t>.stride / MemoryLayout<integer_t>.stride)
         let kr = withUnsafeMutablePointer(to: &load) { ptr in
@@ -253,9 +321,96 @@ final class SystemTelemetryCollector: @unchecked Sendable {
             totalPercent: sample.total,
             availablePercent: sample.available,
             temperatureCelsius: thermalReader.readCPUTemperatureCelsius(),
-            uptimeSeconds: ProcessInfo.processInfo.systemUptime,
-            history: cpuHistory
+            uptimeSeconds: Self.uptime(),
+            history: cpuHistory,
+            thermalState: ProcessInfo.processInfo.thermalState,
+            cores: includeDetails ? collectCores() : [],
+            loadAverages: includeDetails ? Self.loadAverages() : [],
+            gpuPercent: includeDetails ? Self.gpuPercent() : nil
         )
+    }
+
+    /// Time since the last restart, like `uptime`. ProcessInfo.systemUptime leaves out time spent asleep.
+    static func uptime() -> TimeInterval {
+        var boot = timeval()
+        var size = MemoryLayout<timeval>.stride
+        guard sysctlbyname("kern.boottime", &boot, &size, nil, 0) == 0, boot.tv_sec > 0 else {
+            return ProcessInfo.processInfo.systemUptime
+        }
+        return max(0, Date().timeIntervalSince1970 - Double(boot.tv_sec))
+    }
+
+    private func collectCores() -> [CoreLoad] {
+        var coreCount: natural_t = 0
+        var info: processor_info_array_t?
+        var infoCount: mach_msg_type_number_t = 0
+        guard host_processor_info(mach_host_self(), PROCESSOR_CPU_LOAD_INFO, &coreCount, &info, &infoCount) == KERN_SUCCESS,
+              let info else { return [] }
+        defer {
+            let size = vm_size_t(infoCount) * vm_size_t(MemoryLayout<integer_t>.stride)
+            vm_deallocate(mach_task_self_, vm_address_t(UInt(bitPattern: info)), size)
+        }
+        let ticks = (0..<Int(coreCount)).map { core -> (busy: UInt32, total: UInt32) in
+            let states = (0..<Int(CPU_STATE_MAX)).map { UInt32(bitPattern: info[core * Int(CPU_STATE_MAX) + $0]) }
+            let total = states.reduce(0, &+)
+            return (total &- states[Int(CPU_STATE_IDLE)], total)
+        }
+        defer { prevCoreTicks = ticks }
+        guard prevCoreTicks.count == ticks.count else { return [] }
+        return ticks.enumerated().map { index, now in
+            let total = now.total &- prevCoreTicks[index].total
+            let busy = now.busy &- prevCoreTicks[index].busy
+            let percent = total > 0 ? min(100, Double(busy) / Double(total) * 100) : 0
+            return CoreLoad(id: index, percent: percent, isEfficiency: efficiencyCores.contains(index))
+        }
+    }
+
+    private static func readEfficiencyCores() -> Set<Int> {
+        let cpus = IORegistryEntryFromPath(kIOMainPortDefault, "IODeviceTree:/cpus")
+        guard cpus != 0 else { return [] }
+        defer { IOObjectRelease(cpus) }
+        var children: io_iterator_t = 0
+        guard IORegistryEntryGetChildIterator(cpus, "IODeviceTree", &children) == KERN_SUCCESS else { return [] }
+        defer { IOObjectRelease(children) }
+        var result: Set<Int> = []
+        var index = 0
+        while case let cpu = IOIteratorNext(children), cpu != 0 {
+            defer { IOObjectRelease(cpu); index += 1 }
+            let type = IORegistryEntryCreateCFProperty(cpu, "cluster-type" as CFString, kCFAllocatorDefault, 0)?.takeRetainedValue() as? Data
+            if type?.first == UInt8(ascii: "E") { result.insert(index) }
+        }
+        return result
+    }
+
+    private static func loadAverages() -> [Double] {
+        var values = [Double](repeating: 0, count: 3)
+        return getloadavg(&values, 3) == 3 ? values : []
+    }
+
+    private static func gpuPercent() -> Int? {
+        let service = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("IOAccelerator"))
+        guard service != 0 else { return nil }
+        defer { IOObjectRelease(service) }
+        let stats = IORegistryEntryCreateCFProperty(service, "PerformanceStatistics" as CFString, kCFAllocatorDefault, 0)?
+            .takeRetainedValue() as? [String: Any]
+        return stats?["Device Utilization %"] as? Int
+    }
+
+    private static func memoryPressure() -> MemoryPressure {
+        var level: Int32 = 0
+        var size = MemoryLayout<Int32>.size
+        guard sysctlbyname("kern.memorystatus_vm_pressure_level", &level, &size, nil, 0) == 0 else { return .normal }
+        switch level {
+        case 4: return .critical
+        case 2: return .warning
+        default: return .normal
+        }
+    }
+
+    private static func swapUsedBytes() -> UInt64 {
+        var usage = xsw_usage()
+        var size = MemoryLayout<xsw_usage>.size
+        return sysctlbyname("vm.swapusage", &usage, &size, nil, 0) == 0 ? usage.xsu_used : 0
     }
 
     func collectMemory() -> MemorySnapshot {
@@ -289,16 +444,56 @@ final class SystemTelemetryCollector: @unchecked Sendable {
             appBytes: appMem,
             wiredBytes: wired,
             compressedBytes: compressed,
-            usedPercent: usedPct
+            usedPercent: usedPct,
+            pressure: Self.memoryPressure(),
+            cachedBytes: UInt64(vmStats.external_page_count) * pageSize + purgeable,
+            swapUsedBytes: Self.swapUsedBytes()
         )
     }
 
-    func collectNetwork(includeRSSI: Bool = false) -> NetworkSnapshot {
+    /// 64-bit byte counters. getifaddrs and NET_RT_IFLIST2 give ordinary processes values that wrap at 4 GB.
+    static func interfaceByteCounts(_ name: String) -> ByteCounts? {
+        let index = if_nametoindex(name)
+        guard index != 0 else { return nil }
+        var mib: [Int32] = [CTL_NET, PF_LINK, NETLINK_GENERIC, IFMIB_IFDATA, Int32(index), IFDATA_GENERAL]
+        var data = ifmibdata()
+        var size = MemoryLayout<ifmibdata>.size
+        guard sysctl(&mib, UInt32(mib.count), &data, &size, nil, 0) == 0 else { return nil }
+        return (data.ifmd_data.ifi_ibytes, data.ifmd_data.ifi_obytes)
+    }
+
+    /// Traffic between two samples. Interfaces missing from either are skipped: one that reconnects keeps its old
+    /// counter, which would otherwise show up as a huge burst.
+    static func bytesTransferred(from old: [String: ByteCounts], to new: [String: ByteCounts]) -> ByteCounts {
+        var total: ByteCounts = (0, 0)
+        for (name, now) in new {
+            guard let before = old[name] else { continue }
+            if now.received >= before.received { total.received += now.received - before.received }
+            if now.sent >= before.sent { total.sent += now.sent - before.sent }
+        }
+        return total
+    }
+
+    static func wifiSecurity(_ security: CWSecurity) -> (label: String, isStrong: Bool) {
+        switch security {
+        case .wpa3Personal, .wpa3Transition: return ("WPA3 Personal", true)
+        case .wpa3Enterprise: return ("WPA3 Enterprise", true)
+        case .wpa2Personal: return ("WPA2 Personal", true)
+        case .wpa2Enterprise: return ("WPA2 Enterprise", true)
+        case .OWE: return ("Enhanced Open", true)
+        case .oweTransition: return ("Enhanced Open (Transition)", false)
+        case .wpaPersonal, .wpaPersonalMixed: return ("WPA Personal", false)
+        case .wpaEnterprise, .wpaEnterpriseMixed: return ("WPA Enterprise", false)
+        case .WEP, .dynamicWEP: return ("WEP (Insecure)", false)
+        case .none: return ("Open (Unencrypted)", false)
+        default: return ("Unknown", false)
+        }
+    }
+
+    func collectNetwork(includeDetails: Bool = false) -> NetworkSnapshot {
         var ifaddr: UnsafeMutablePointer<ifaddrs>?
-        var totalIn: UInt64 = 0
-        var totalOut: UInt64 = 0
-        var hasActiveIPv4 = false
-        var localIP: String?
+        var counts: [String: ByteCounts] = [:]
+        var addresses: [(interface: String, ip: String)] = []
 
         if getifaddrs(&ifaddr) == 0, let first = ifaddr {
             defer { freeifaddrs(first) }
@@ -309,18 +504,13 @@ final class SystemTelemetryCollector: @unchecked Sendable {
                 let isUp = (flags & IFF_UP) != 0 && (flags & IFF_RUNNING) != 0 && (flags & IFF_LOOPBACK) == 0
                 if isUp, name.hasPrefix("en") {
                     let family = cur.pointee.ifa_addr?.pointee.sa_family
-                    if family == UInt8(AF_LINK), let data = cur.pointee.ifa_data {
-                        let ifData = data.assumingMemoryBound(to: if_data.self).pointee
-                        totalIn &+= UInt64(ifData.ifi_ibytes)
-                        totalOut &+= UInt64(ifData.ifi_obytes)
+                    if family == UInt8(AF_LINK), let bytes = Self.interfaceByteCounts(name) {
+                        counts[name] = bytes
                     } else if family == UInt8(AF_INET), let addr = cur.pointee.ifa_addr {
-                        hasActiveIPv4 = true
-                        if localIP == nil {
-                            var host = [CChar](repeating: 0, count: Int(NI_MAXHOST))
-                            if getnameinfo(addr, socklen_t(addr.pointee.sa_len), &host, socklen_t(host.count), nil, 0, NI_NUMERICHOST) == 0 {
-                                let bytes = host.prefix { $0 != 0 }.map { UInt8(bitPattern: $0) }
-                                localIP = String(decoding: bytes, as: UTF8.self)
-                            }
+                        var host = [CChar](repeating: 0, count: Int(NI_MAXHOST))
+                        if getnameinfo(addr, socklen_t(addr.pointee.sa_len), &host, socklen_t(host.count), nil, 0, NI_NUMERICHOST) == 0 {
+                            let bytes = host.prefix { $0 != 0 }.map { UInt8(bitPattern: $0) }
+                            addresses.append((name, String(decoding: bytes, as: UTF8.self)))
                         }
                     }
                 }
@@ -328,17 +518,25 @@ final class SystemTelemetryCollector: @unchecked Sendable {
             }
         }
 
+        // With cable and Wi-Fi both connected, describe the one macOS is using. Through a VPN that isn't known.
+        let ipv4 = Self.globalNetworkValue("IPv4")
+        let primary = (ipv4?["PrimaryInterface"] as? String).flatMap { name in addresses.first { $0.interface == name } }
+
+        let totalIn = counts.values.reduce(UInt64(0)) { $0 + $1.received }
+        let totalOut = counts.values.reduce(UInt64(0)) { $0 + $1.sent }
+
         let now = Date()
         var downSpeed = 0.0
         var upSpeed = 0.0
         if let prev = prevNetBytes {
             let dt = now.timeIntervalSince(prev.timestamp)
             if dt > 0.1 {
-                if totalIn >= prev.inBytes { downSpeed = Double(totalIn - prev.inBytes) / dt }
-                if totalOut >= prev.outBytes { upSpeed = Double(totalOut - prev.outBytes) / dt }
+                let moved = Self.bytesTransferred(from: prev.counts, to: counts)
+                downSpeed = Double(moved.received) / dt
+                upSpeed = Double(moved.sent) / dt
             }
         }
-        prevNetBytes = (totalIn, totalOut, now)
+        prevNetBytes = (counts, now)
 
         downloadHistory.append(downSpeed)
         uploadHistory.append(upSpeed)
@@ -346,12 +544,12 @@ final class SystemTelemetryCollector: @unchecked Sendable {
         if uploadHistory.count > 40 { uploadHistory.removeFirst(uploadHistory.count - 40) }
 
         // Cache CoreWLAN SSID/security for 15s to minimize airportd XPC wakeups
-        let wifiMeta: (active: Bool, label: String, secLabel: String, secStrong: Bool)
+        var wifiMeta: (active: Bool, label: String, secLabel: String, secStrong: Bool)
         var rssiOut: Int? = nil
 
         if let cached = cachedWiFiMeta, now.timeIntervalSince(cached.timestamp) < 15.0 {
             wifiMeta = (cached.active, cached.label, cached.secLabel, cached.secStrong)
-            if includeRSSI && cached.active, let iface = CWWiFiClient.shared().interface() {
+            if includeDetails && cached.active, let iface = CWWiFiClient.shared().interface() {
                 let r = iface.rssiValue()
                 if r != 0 { rssiOut = r }
             }
@@ -359,23 +557,18 @@ final class SystemTelemetryCollector: @unchecked Sendable {
             let wifiInterface = CWWiFiClient.shared().interface()
             let wifiRSSI = wifiInterface?.rssiValue() ?? 0
             let wifiActive = wifiInterface?.powerOn() == true && wifiRSSI != 0
-            if includeRSSI && wifiActive { rssiOut = wifiRSSI }
+            if includeDetails && wifiActive { rssiOut = wifiRSSI }
 
             let wLabel = (wifiInterface?.ssid()).flatMap { $0.isEmpty ? nil : $0 } ?? "Wi-Fi"
             let sec = wifiInterface?.security() ?? .unknown
-            let (sLabel, sStrong): (String, Bool) = {
-                switch sec {
-                case .wpa3Personal, .wpa3Transition: return ("WPA3 Personal", true)
-                case .wpa3Enterprise: return ("WPA3 Enterprise", true)
-                case .wpa2Personal: return ("WPA2 Personal", true)
-                case .wpa2Enterprise: return ("WPA2 Enterprise", true)
-                case .wpaPersonal, .wpaPersonalMixed: return ("WPA Personal", false)
-                case .none: return ("Open (Unencrypted)", false)
-                default: return ("Encrypted Wi-Fi", true)
-                }
-            }()
+            let (sLabel, sStrong) = Self.wifiSecurity(sec)
             cachedWiFiMeta = (now, wifiActive, wLabel, sLabel, sStrong)
             wifiMeta = (wifiActive, wLabel, sLabel, sStrong)
+        }
+
+        if let primary, let wifiName = CWWiFiClient.shared().interface()?.interfaceName, primary.interface != wifiName {
+            wifiMeta.active = false
+            rssiOut = nil
         }
 
         let label: String
@@ -385,12 +578,12 @@ final class SystemTelemetryCollector: @unchecked Sendable {
 
         if wifiMeta.active {
             label = wifiMeta.label
-            connType = "Wi-Fi connection"
+            connType = "Connected wirelessly"
             secLabel = wifiMeta.secLabel
             secStrong = wifiMeta.secStrong
-        } else if hasActiveIPv4 {
+        } else if !addresses.isEmpty {
             label = "Ethernet"
-            connType = "Wired connection"
+            connType = "Connected by cable"
             secLabel = "Wired LAN"
             secStrong = true
         } else {
@@ -401,20 +594,40 @@ final class SystemTelemetryCollector: @unchecked Sendable {
         }
 
         return NetworkSnapshot(
-            isConnected: hasActiveIPv4 || wifiMeta.active,
+            isConnected: !addresses.isEmpty || wifiMeta.active,
             interfaceLabel: label,
             connectionType: connType,
             securityLabel: secLabel,
             securityIsStrong: secStrong,
-            localIP: localIP,
+            localIP: (primary ?? addresses.first)?.ip,
             rssi: rssiOut,
             uploadBytesPerSec: upSpeed,
             downloadBytesPerSec: downSpeed,
             totalDownloadBytes: totalIn,
             totalUploadBytes: totalOut,
             downloadHistory: downloadHistory,
-            uploadHistory: uploadHistory
+            uploadHistory: uploadHistory,
+            channel: includeDetails && wifiMeta.active ? Self.wifiChannel() : nil,
+            linkSpeedMbps: includeDetails && wifiMeta.active
+                ? (CWWiFiClient.shared().interface()?.transmitRate()).flatMap { $0 > 0 ? $0 : nil } : nil,
+            router: includeDetails ? ipv4?["Router"] as? String : nil,
+            dnsServers: includeDetails ? Self.globalNetworkValue("DNS")?["ServerAddresses"] as? [String] ?? [] : []
         )
+    }
+
+    private static func globalNetworkValue(_ entity: String) -> [String: Any]? {
+        SCDynamicStoreCopyValue(nil, "State:/Network/Global/\(entity)" as CFString) as? [String: Any]
+    }
+
+    private static func wifiChannel() -> String? {
+        guard let channel = CWWiFiClient.shared().interface()?.wlanChannel() else { return nil }
+        let band = switch channel.channelBand {
+        case .band2GHz: " (2.4 GHz)"
+        case .band5GHz: " (5 GHz)"
+        case .band6GHz: " (6 GHz)"
+        default: ""
+        }
+        return "\(channel.channelNumber)\(band)"
     }
 
     func collectBluetoothDevices(forceRefresh: Bool = false) -> [BluetoothDeviceItem] {
@@ -530,7 +743,7 @@ final class SystemTelemetryCollector: @unchecked Sendable {
         return nil
     }
 
-    func collectTopConsumers(sortByCPU: Bool, limit: Int = 5) -> [ProcessConsumer] {
+    func collectTopConsumers(sortByCPU: Bool, includeAll: Bool = false) -> [ProcessConsumer] {
         // Group processes by owning macOS Application (via NSRunningApplication, outermost .app bundle, or parent PID).
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: "/bin/ps")
@@ -598,13 +811,14 @@ final class SystemTelemetryCollector: @unchecked Sendable {
             var bundleID: String?
             var bundlePath: String?
             var isApp: Bool
+            var canQuit: Bool
         }
 
         var grouped: [String: Agg] = [:]
 
         for item in rawList {
             let baseName = URL(fileURLWithPath: item.comm).lastPathComponent
-            if baseName == "ps" || baseName == "kernel_task" || baseName == "WindowServer" { continue }
+            if baseName == "ps" || (!includeAll && (baseName == "kernel_task" || baseName == "WindowServer")) { continue }
 
             // 1. Check outermost .app bundle in path (catches Chrome Helper, Electron Helper, etc.)
             let bundleInfo = Self.topLevelAppBundle(fromPath: item.comm)
@@ -617,6 +831,9 @@ final class SystemTelemetryCollector: @unchecked Sendable {
             let bundlePath = matchedApp?.bundleURL?.path ?? bundleInfo?.bundlePath
             let key = matchedApp?.bundleIdentifier ?? bundlePath ?? displayName
             let targetPID = matchedApp?.processIdentifier ?? item.pid
+            let canQuit = matchedApp.map {
+                ProcessConsumer.isSafeToQuit(policy: $0.activationPolicy, bundlePath: $0.bundleURL?.path)
+            } ?? false
             let isGUI = (matchedApp?.activationPolicy == .regular) || (bundlePath != nil)
 
             if var existing = grouped[key] {
@@ -625,6 +842,7 @@ final class SystemTelemetryCollector: @unchecked Sendable {
                 if matchedApp?.activationPolicy == .regular {
                     existing.pid = targetPID
                     existing.isApp = true
+                    existing.canQuit = canQuit
                 }
                 if existing.bundlePath == nil { existing.bundlePath = bundlePath }
                 grouped[key] = existing
@@ -636,20 +854,21 @@ final class SystemTelemetryCollector: @unchecked Sendable {
                     memBytes: item.memBytes,
                     bundleID: matchedApp?.bundleIdentifier,
                     bundlePath: bundlePath,
-                    isApp: isGUI
+                    isApp: isGUI,
+                    canQuit: canQuit
                 )
             }
         }
 
         // Prefer real GUI / .app applications when available, falling back to all processes
         let appOnly = grouped.values.filter { $0.isApp }
-        let pool = appOnly.count >= 3 ? appOnly : Array(grouped.values)
+        let pool = !includeAll && appOnly.count >= 3 ? appOnly : Array(grouped.values)
 
         let sorted = pool.sorted { a, b in
             sortByCPU ? (a.cpu > b.cpu) : (a.memBytes > b.memBytes)
         }
 
-        return sorted.prefix(limit).map {
+        return sorted.prefix(includeAll ? sorted.count : 5).map {
             ProcessConsumer(
                 id: $0.pid,
                 name: $0.name,
@@ -657,7 +876,8 @@ final class SystemTelemetryCollector: @unchecked Sendable {
                 memoryBytes: $0.memBytes,
                 bundleIdentifier: $0.bundleID,
                 appBundlePath: $0.bundlePath,
-                isApp: $0.isApp
+                isApp: $0.isApp,
+                canQuit: $0.canQuit
             )
         }
     }

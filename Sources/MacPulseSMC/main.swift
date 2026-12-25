@@ -1,5 +1,6 @@
 import Foundation
 import IOKit
+import IOKit.ps
 
 // MARK: - AppleSMC Structs (Exact 80-byte C ABI layout)
 
@@ -175,7 +176,7 @@ private final class AppleSMCClient {
 // MARK: - CLI Commands
 
 private func printStatus(_ smc: AppleSMCClient) {
-    let keys = ["CH0B", "CH0C", "CH0I", "CHTE", "CHTC", "CHIE"]
+    let keys = ["CH0B", "CH0C", "CH0I", "CHTE", "CHTC", "CHIE", "bfD0", "bfE0", "bfF0"]
     var payload: [String: String] = [:]
     for key in keys {
         if let bytes = try? smc.readBytes(key) {
@@ -194,30 +195,136 @@ private func isWritable(_ info: SMCKeyInfoData) -> Bool {
     (info.dataAttributes & 0x40) != 0
 }
 
-private func setCharging(_ smc: AppleSMCClient, enabled: Bool) throws {
-    // 1. Legacy Apple Silicon (macOS 12-15): CH0B + CH0C = 00 enables, 02 pauses.
-    var wroteAny = false
-    let legacyByte: UInt8 = enabled ? 0x00 : 0x02
-    for key in ["CH0B", "CH0C"] {
+private func leUInt32Bytes(_ value: UInt32) -> [UInt8] {
+    let le = value.littleEndian
+    return withUnsafeBytes(of: le) { Array($0) }
+}
+
+private let kExitAdapterCutoffRequired: Int32 = 10
+
+private func trySetFirmwareLimit(_ smc: AppleSMCClient, enabled: Bool, upperPercent: Int, lowerPercent: Int) -> Bool {
+    guard let f0 = try? smc.keyInfo("bfF0"), isWritable(f0),
+          let d0 = try? smc.keyInfo("bfD0"), isWritable(d0), d0.dataSize >= 4,
+          let e0 = try? smc.keyInfo("bfE0"), isWritable(e0), e0.dataSize >= 4 else {
+        return false
+    }
+    do {
+        if enabled {
+            let clampedUpper = UInt32(min(100, max(50, upperPercent)))
+            let clampedLower = UInt32(min(Int(clampedUpper), max(20, lowerPercent)))
+            try smc.writeBytes("bfD0", leUInt32Bytes(clampedUpper), knownInfo: d0)
+            try smc.writeBytes("bfE0", leUInt32Bytes(clampedLower), knownInfo: e0)
+            do {
+                try smc.writeBytes("bfF0", [0x01], knownInfo: f0)
+            } catch {
+                // Roll back threshold registers if activation key is entitlement-gated
+                _ = try? smc.writeBytes("bfD0", leUInt32Bytes(0), knownInfo: d0)
+                _ = try? smc.writeBytes("bfE0", leUInt32Bytes(0), knownInfo: e0)
+                throw error
+            }
+        } else {
+            try smc.writeBytes("bfF0", [0x00], knownInfo: f0)
+            try smc.writeBytes("bfD0", leUInt32Bytes(0), knownInfo: d0)
+            try smc.writeBytes("bfE0", leUInt32Bytes(0), knownInfo: e0)
+        }
+        return true
+    } catch {
+        return false
+    }
+}
+
+private func restoreACAdapter(_ smc: AppleSMCClient) -> Bool {
+    var restoredAny = false
+    for key in ["CH0I", "CHIE"] {
         if let info = try? smc.keyInfo(key), isWritable(info) {
-            try smc.writeBytes(key, [legacyByte], knownInfo: info)
+            if (try? smc.writeBytes(key, [0x00], knownInfo: info)) != nil {
+                restoredAny = true
+            }
+        }
+    }
+    return restoredAny
+}
+
+private func setCharging(
+    _ smc: AppleSMCClient,
+    enabled: Bool,
+    limitPercent: Int = 80,
+    allowAdapterCutoff: Bool = true
+) throws {
+    if enabled {
+        // Restore all writable charging-inhibit, firmware-limit, and adapter-cutoff keys so AC is always re-enabled.
+        var wroteAny = false
+        for key in ["CH0B", "CH0C"] {
+            if let info = try? smc.keyInfo(key), isWritable(info),
+               (try? smc.writeBytes(key, [0x00], knownInfo: info)) != nil {
+                wroteAny = true
+            }
+        }
+        for key in ["CHTE", "CHTC"] {
+            if let info = try? smc.keyInfo(key), isWritable(info), info.dataSize >= 4,
+               (try? smc.writeBytes(key, [0x00, 0x00, 0x00, 0x00], knownInfo: info)) != nil {
+                wroteAny = true
+            }
+        }
+        if trySetFirmwareLimit(smc, enabled: false, upperPercent: 0, lowerPercent: 0) {
             wroteAny = true
         }
+        if restoreACAdapter(smc) {
+            wroteAny = true
+        }
+        guard wroteAny else {
+            throw NSError(domain: "MacPulseSMC", code: 2, userInfo: [NSLocalizedDescriptionKey: "No writable charging SMC key found"])
+        }
+        return
     }
-    if wroteAny { return }
 
-    // 2. Writable 4-byte charge-inhibit key (CHTE / CHTC) if firmware allows writes.
+    // Pausing charging: prefer keys that keep the AC adapter connected (ExternalConnected = Yes)
+    // so clamshell mode and external displays never drop.
+
+    // 1. Legacy Apple Silicon (macOS 12-15): CH0B + CH0C = 02 pauses charging while keeping AC connected.
+    var wroteLegacy = false
+    for key in ["CH0B", "CH0C"] {
+        if let info = try? smc.keyInfo(key), isWritable(info) {
+            if (try? smc.writeBytes(key, [0x02], knownInfo: info)) != nil {
+                wroteLegacy = true
+            }
+        }
+    }
+    if wroteLegacy {
+        _ = restoreACAdapter(smc)
+        print("{\"method\":\"legacy-inhibit\"}")
+        return
+    }
+
+    // 2. Writable 4-byte charge-inhibit key (CHTE / CHTC) if firmware allows writes (keeps AC connected).
     for key in ["CHTE", "CHTC"] {
         if let info = try? smc.keyInfo(key), isWritable(info), info.dataSize >= 4 {
-            try smc.writeBytes(key, enabled ? [0x00, 0x00, 0x00, 0x00] : [0x01, 0x00, 0x00, 0x00], knownInfo: info)
-            return
+            if (try? smc.writeBytes(key, [0x01, 0x00, 0x00, 0x00], knownInfo: info)) != nil {
+                _ = restoreACAdapter(smc)
+                print("{\"method\":\"charge-inhibit\"}")
+                return
+            }
         }
     }
 
-    // 3. macOS Tahoe (26.x) Apple Silicon: CHIE (1-byte adapter inhibit, RW) is the writable control channel.
-    //    0x08 inhibits AC charging/adapter (hysteresis hold/discharge), 0x00 restores normal AC charging.
+    // 3. Modern Apple Silicon firmware SoC limit keys (bfD0 upper, bfE0 lower, bfF0 enable) — keeps AC connected.
+    let lowerPercent = max(20, limitPercent - 2)
+    if trySetFirmwareLimit(smc, enabled: true, upperPercent: limitPercent, lowerPercent: lowerPercent) {
+        _ = restoreACAdapter(smc)
+        print("{\"method\":\"firmware-limit\"}")
+        return
+    }
+
+    // 4. Fallback: CHIE = 0x08 inhibits AC adapter input (ExternalConnected = No).
+    //    If caller disallowed adapter cutoff (e.g., external display / clamshell mode active), restore AC and signal.
     if let info = try? smc.keyInfo("CHIE"), isWritable(info) {
-        try smc.writeBytes("CHIE", [enabled ? 0x00 : 0x08], knownInfo: info)
+        if !allowAdapterCutoff {
+            _ = try? smc.writeBytes("CHIE", [0x00], knownInfo: info)
+            fputs("ADAPTER_CUTOFF_REQUIRED: Only CHIE adapter-cutoff is writable on this macOS version.\n", stderr)
+            exit(kExitAdapterCutoffRequired)
+        }
+        try smc.writeBytes("CHIE", [0x08], knownInfo: info)
+        print("{\"method\":\"adapter-cutoff\"}")
         return
     }
 
@@ -236,6 +343,67 @@ private func setDischarging(_ smc: AppleSMCClient, forced: Bool) throws {
     }
 }
 
+// MARK: - Hold Watcher
+
+private let safetyFloorPercent = 20
+
+private let ownerPath = "/var/run/macpulse-smc.owner"
+
+/// The keys on this Mac that can pause charging or cut the adapter off. Looks three times, as a lookup can fail.
+private func findHoldKeys(_ smc: AppleSMCClient) -> Set<String> {
+    var found: Set<String> = []
+    for attempt in 0..<3 {
+        if attempt > 0 { usleep(200_000) }
+        for key in ["CH0B", "CH0C", "CHTE", "CHTC", "bfF0", "CH0I", "CHIE"] {
+            if let info = try? smc.keyInfo(key), isWritable(info) { found.insert(key) }
+        }
+    }
+    return found
+}
+
+private func batteryPercent() -> Int? {
+    guard let info = IOPSCopyPowerSourcesInfo()?.takeRetainedValue(),
+          let sources = IOPSCopyPowerSourcesList(info)?.takeRetainedValue() as? [CFTypeRef] else { return nil }
+    for source in sources {
+        guard let details = IOPSGetPowerSourceDescription(info, source)?.takeUnretainedValue() as? [String: Any],
+              details[kIOPSTypeKey] as? String == kIOPSInternalBatteryType,
+              let current = details[kIOPSCurrentCapacityKey] as? Int,
+              let maximum = details[kIOPSMaxCapacityKey] as? Int, maximum > 0 else { continue }
+        return current * 100 / maximum
+    }
+    return nil
+}
+
+/// Call after pausing charging or cutting the adapter off for the app `owner`.
+private func startWatcher(owner: pid_t?, _ smc: AppleSMCClient) throws {
+    guard let owner else { return }
+    if let path = HoldWatcher.executablePath(),
+       HoldWatcher.spawnDetached(path: path, arguments: ["watch", "\(owner)"]) { return }
+    try setCharging(smc, enabled: true)
+    throw NSError(domain: "MacPulseSMC", code: 4, userInfo: [NSLocalizedDescriptionKey: "Could not start the charging safety watcher"])
+}
+
+private func runWatcher(owner: pid_t) throws {
+    let lockPath = "/var/run/macpulse-smc-\(owner).lock"
+    guard HoldWatcher.acquireLock(path: lockPath) else { return }
+    var client = try? AppleSMCClient()
+    for _ in 0..<30 where client == nil {
+        sleep(1)
+        client = try? AppleSMCClient()
+    }
+    guard let smc = client else { throw NSError(domain: "MacPulseSMC", code: 5, userInfo: [NSLocalizedDescriptionKey: "Could not open the SMC"]) }
+    let keys = findHoldKeys(smc)
+    HoldWatcher.run(
+        owner: owner,
+        // A key that can't be read may well be holding: assume so and try again.
+        isHeld: { keys.contains { key in (try? smc.readBytes(key))?.contains { $0 != 0 } ?? true } },
+        isAtSafetyFloor: { (batteryPercent() ?? 100) <= safetyFloorPercent },
+        isReplaced: { HoldWatcher.isReplaced(owner: owner, path: ownerPath) },
+        release: { try? setCharging(smc, enabled: true) }
+    )
+    if kill(owner, 0) != 0 { unlink(lockPath) }
+}
+
 private func runPurge() throws {
     let proc = Process()
     proc.executableURL = URL(fileURLWithPath: "/usr/sbin/purge")
@@ -248,14 +416,27 @@ private func runPurge() throws {
 
 // MARK: - Entry Point
 
-let args = Array(CommandLine.arguments.dropFirst())
+var args = Array(CommandLine.arguments.dropFirst())
+var owner: pid_t?
+if let index = args.firstIndex(of: "--owner"), index + 1 < args.count {
+    owner = pid_t(args[index + 1]).flatMap { $0 > 1 ? $0 : nil }
+    args.removeSubrange(index...(index + 1))
+}
 guard let command = args.first else {
-    fputs("Usage: macpulse-smc <status|charge-on|charge-off|discharge-on|discharge-off|purge>\n", stderr)
+    fputs("Usage: macpulse-smc <version|status|charge-on|charge-off|discharge-on|discharge-off|purge>\n", stderr)
     exit(2)
 }
 
 do {
     switch command {
+    case "version":
+        print(helperVersion)
+    case "watch":
+        guard args.count > 1, let pid = pid_t(args[1]), pid > 1 else {
+            fputs("Usage: macpulse-smc watch <pid>\n", stderr)
+            exit(2)
+        }
+        try runWatcher(owner: pid)
     case "status":
         let smc = try AppleSMCClient()
         printStatus(smc)
@@ -277,10 +458,17 @@ do {
         try setCharging(smc, enabled: true)
     case "charge-off":
         let smc = try AppleSMCClient()
-        try setCharging(smc, enabled: false)
+        let flags = Array(args.dropFirst())
+        let allowAdapterCutoff = !flags.contains("--no-adapter-cutoff")
+        let limitPercent = flags.compactMap { Int($0) }.first ?? 80
+        if let owner { HoldWatcher.recordOwner(owner, path: ownerPath) }
+        try setCharging(smc, enabled: false, limitPercent: limitPercent, allowAdapterCutoff: allowAdapterCutoff)
+        try startWatcher(owner: owner, smc)
     case "discharge-on":
         let smc = try AppleSMCClient()
+        if let owner { HoldWatcher.recordOwner(owner, path: ownerPath) }
         try setDischarging(smc, forced: true)
+        try startWatcher(owner: owner, smc)
     case "discharge-off":
         let smc = try AppleSMCClient()
         try setDischarging(smc, forced: false)
