@@ -2,6 +2,7 @@ import AppKit
 
 /// Menu bar icon: a gauge with a pulse trace for its needle. Drawn as a template so macOS tints it for the bar.
 /// `filled` marks that MacPulse is running the battery down on purpose.
+@MainActor
 enum MenuBarIcon {
     static let outline = make(filled: false)
     static let filled = make(filled: true)
