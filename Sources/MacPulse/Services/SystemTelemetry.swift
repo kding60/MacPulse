@@ -185,7 +185,8 @@ final class SystemTelemetryCollector: @unchecked Sendable {
     private var prevCPUTicks: (user: UInt64, system: UInt64, idle: UInt64, nice: UInt64)?
     private var cpuHistory: [CPUSample] = []
 
-    private var prevNetBytes: (inBytes: UInt64, outBytes: UInt64, timestamp: Date)?
+    typealias ByteCounts = (received: UInt64, sent: UInt64)
+    private var prevNetBytes: (counts: [String: ByteCounts], timestamp: Date)?
     private var downloadHistory: [Double] = []
     private var uploadHistory: [Double] = []
 
@@ -293,10 +294,48 @@ final class SystemTelemetryCollector: @unchecked Sendable {
         )
     }
 
+    /// 64-bit byte counters. getifaddrs and NET_RT_IFLIST2 give ordinary processes values that wrap at 4 GB.
+    static func interfaceByteCounts(_ name: String) -> ByteCounts? {
+        let index = if_nametoindex(name)
+        guard index != 0 else { return nil }
+        var mib: [Int32] = [CTL_NET, PF_LINK, NETLINK_GENERIC, IFMIB_IFDATA, Int32(index), IFDATA_GENERAL]
+        var data = ifmibdata()
+        var size = MemoryLayout<ifmibdata>.size
+        guard sysctl(&mib, UInt32(mib.count), &data, &size, nil, 0) == 0 else { return nil }
+        return (data.ifmd_data.ifi_ibytes, data.ifmd_data.ifi_obytes)
+    }
+
+    /// Traffic between two samples. Interfaces missing from either are skipped: one that reconnects keeps its old
+    /// counter, which would otherwise show up as a huge burst.
+    static func bytesTransferred(from old: [String: ByteCounts], to new: [String: ByteCounts]) -> ByteCounts {
+        var total: ByteCounts = (0, 0)
+        for (name, now) in new {
+            guard let before = old[name] else { continue }
+            if now.received >= before.received { total.received += now.received - before.received }
+            if now.sent >= before.sent { total.sent += now.sent - before.sent }
+        }
+        return total
+    }
+
+    static func wifiSecurity(_ security: CWSecurity) -> (label: String, isStrong: Bool) {
+        switch security {
+        case .wpa3Personal, .wpa3Transition: return ("WPA3 Personal", true)
+        case .wpa3Enterprise: return ("WPA3 Enterprise", true)
+        case .wpa2Personal: return ("WPA2 Personal", true)
+        case .wpa2Enterprise: return ("WPA2 Enterprise", true)
+        case .OWE: return ("Enhanced Open", true)
+        case .oweTransition: return ("Enhanced Open (Transition)", false)
+        case .wpaPersonal, .wpaPersonalMixed: return ("WPA Personal", false)
+        case .wpaEnterprise, .wpaEnterpriseMixed: return ("WPA Enterprise", false)
+        case .WEP, .dynamicWEP: return ("WEP (Insecure)", false)
+        case .none: return ("Open (Unencrypted)", false)
+        default: return ("Unknown", false)
+        }
+    }
+
     func collectNetwork(includeRSSI: Bool = false) -> NetworkSnapshot {
         var ifaddr: UnsafeMutablePointer<ifaddrs>?
-        var totalIn: UInt64 = 0
-        var totalOut: UInt64 = 0
+        var counts: [String: ByteCounts] = [:]
         var hasActiveIPv4 = false
         var localIP: String?
 
@@ -309,10 +348,8 @@ final class SystemTelemetryCollector: @unchecked Sendable {
                 let isUp = (flags & IFF_UP) != 0 && (flags & IFF_RUNNING) != 0 && (flags & IFF_LOOPBACK) == 0
                 if isUp, name.hasPrefix("en") {
                     let family = cur.pointee.ifa_addr?.pointee.sa_family
-                    if family == UInt8(AF_LINK), let data = cur.pointee.ifa_data {
-                        let ifData = data.assumingMemoryBound(to: if_data.self).pointee
-                        totalIn &+= UInt64(ifData.ifi_ibytes)
-                        totalOut &+= UInt64(ifData.ifi_obytes)
+                    if family == UInt8(AF_LINK), let bytes = Self.interfaceByteCounts(name) {
+                        counts[name] = bytes
                     } else if family == UInt8(AF_INET), let addr = cur.pointee.ifa_addr {
                         hasActiveIPv4 = true
                         if localIP == nil {
@@ -328,17 +365,21 @@ final class SystemTelemetryCollector: @unchecked Sendable {
             }
         }
 
+        let totalIn = counts.values.reduce(UInt64(0)) { $0 + $1.received }
+        let totalOut = counts.values.reduce(UInt64(0)) { $0 + $1.sent }
+
         let now = Date()
         var downSpeed = 0.0
         var upSpeed = 0.0
         if let prev = prevNetBytes {
             let dt = now.timeIntervalSince(prev.timestamp)
             if dt > 0.1 {
-                if totalIn >= prev.inBytes { downSpeed = Double(totalIn - prev.inBytes) / dt }
-                if totalOut >= prev.outBytes { upSpeed = Double(totalOut - prev.outBytes) / dt }
+                let moved = Self.bytesTransferred(from: prev.counts, to: counts)
+                downSpeed = Double(moved.received) / dt
+                upSpeed = Double(moved.sent) / dt
             }
         }
-        prevNetBytes = (totalIn, totalOut, now)
+        prevNetBytes = (counts, now)
 
         downloadHistory.append(downSpeed)
         uploadHistory.append(upSpeed)
@@ -363,17 +404,7 @@ final class SystemTelemetryCollector: @unchecked Sendable {
 
             let wLabel = (wifiInterface?.ssid()).flatMap { $0.isEmpty ? nil : $0 } ?? "Wi-Fi"
             let sec = wifiInterface?.security() ?? .unknown
-            let (sLabel, sStrong): (String, Bool) = {
-                switch sec {
-                case .wpa3Personal, .wpa3Transition: return ("WPA3 Personal", true)
-                case .wpa3Enterprise: return ("WPA3 Enterprise", true)
-                case .wpa2Personal: return ("WPA2 Personal", true)
-                case .wpa2Enterprise: return ("WPA2 Enterprise", true)
-                case .wpaPersonal, .wpaPersonalMixed: return ("WPA Personal", false)
-                case .none: return ("Open (Unencrypted)", false)
-                default: return ("Encrypted Wi-Fi", true)
-                }
-            }()
+            let (sLabel, sStrong) = Self.wifiSecurity(sec)
             cachedWiFiMeta = (now, wifiActive, wLabel, sLabel, sStrong)
             wifiMeta = (wifiActive, wLabel, sLabel, sStrong)
         }

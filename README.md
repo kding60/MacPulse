@@ -26,7 +26,7 @@
 
 - **System Overview & Drill-Down Modals**
   - **CPU**: Live rolling User/System sparkline, Apple Silicon die temperature (`IOHIDEventSystemClient`), uptime, and top application consumers with one-click Quit.
-  - **Battery & Charge Limiter**: Segmented charge ring, cycle count, health %, temperature, live wattage, 50%–100% charge limit slider, **Discharge**, and **Top Up** (supports Apple Silicon SMC keys including macOS 26 Tahoe `CHIE`).
+  - **Battery & Charge Limiter**: Segmented charge ring, cycle count, health %, temperature, live wattage, 50%–100% charge limit slider, **Discharge**, and **Top Up** (uses the native macOS charge limit on macOS 26.4+, 80–100%, which keeps the adapter and external displays connected; falls back to Apple Silicon SMC keys elsewhere).
   - **Storage & Safe Junk Cleaner**: Category donut breakdown, Trash, and selective cleaning of safe regenerable caches, logs, and opt-in developer caches (Xcode `DerivedData`, Homebrew, npm, pip).
   - **Memory**: App / Wired / Compressed breakdown, **Free Up** (`purge`), and top RAM consumers with Quit.
   - **Network**: Local IP, Wi-Fi security rating (`WPA3` / `WPA2`), RSSI, live Download/Upload sparklines, and built-in speed test (`networkQuality`).

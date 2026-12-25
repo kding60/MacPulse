@@ -14,15 +14,15 @@ struct StorageSnapshot: Equatable, Sendable {
     let totalBytes: UInt64
     let availableBytes: UInt64
     let usedBytes: UInt64
-    let trashBytes: UInt64
-    let trashAccessDenied: Bool
+    var trashBytes: UInt64? // nil until measured
+    var trashAccessDenied: Bool
     let ssdHealthPercent: Int?
     let ssdTempCelsius: Double?
     let categories: [StorageCategory]
     let hasBreakdown: Bool
 
     static let empty = StorageSnapshot(
-        totalBytes: 0, availableBytes: 0, usedBytes: 0, trashBytes: 0,
+        totalBytes: 0, availableBytes: 0, usedBytes: 0, trashBytes: nil,
         trashAccessDenied: false, ssdHealthPercent: nil, ssdTempCelsius: nil,
         categories: [], hasBreakdown: false
     )
@@ -92,34 +92,23 @@ final class StorageCleanerService: @unchecked Sendable {
         )
     }
 
-    /// Full directory breakdown + Trash sizing (only invoked when opening StorageDetailView).
-    func collectStorageOverview() -> StorageSnapshot {
+    /// Full directory breakdown (only invoked when opening StorageDetailView).
+    func collectStorageOverview(trash: (bytes: UInt64, accessDenied: Bool)) -> StorageSnapshot {
         let base = collectVolumeCapacity(preserving: .empty)
         let total = base.totalBytes
         let available = base.availableBytes
         let used = base.usedBytes
 
         let home = fm.homeDirectoryForCurrentUser
-        let trashURL = home.appendingPathComponent(".Trash")
-        let trashAccessDenied: Bool
-        let trashBytes: UInt64
-        do {
-            let entries = try fm.contentsOfDirectory(at: trashURL, includingPropertiesForKeys: nil, options: [])
-            trashAccessDenied = false
-            trashBytes = entries.reduce(UInt64(0)) { $0 + directorySize($1, maxDepth: 12) }
-        } catch {
-            trashAccessDenied = true
-            trashBytes = 0
-        }
 
-        let appsBytes = directorySize(URL(fileURLWithPath: "/Applications"), maxDepth: 3)
-        let docsBytes = directorySize(home.appendingPathComponent("Documents"), maxDepth: 4)
-            + directorySize(home.appendingPathComponent("Desktop"), maxDepth: 3)
-        let downloadsBytes = directorySize(home.appendingPathComponent("Downloads"), maxDepth: 3)
-        let mediaBytes = directorySize(home.appendingPathComponent("Movies"), maxDepth: 3)
-            + directorySize(home.appendingPathComponent("Pictures"), maxDepth: 3)
-            + directorySize(home.appendingPathComponent("Music"), maxDepth: 3)
-        let devBytes = directorySize(home.appendingPathComponent("Library/Developer"), maxDepth: 3)
+        let appsBytes = directorySize(URL(fileURLWithPath: "/Applications"))
+        let docsBytes = directorySize(home.appendingPathComponent("Documents"))
+            + directorySize(home.appendingPathComponent("Desktop"))
+        let downloadsBytes = directorySize(home.appendingPathComponent("Downloads"))
+        let mediaBytes = directorySize(home.appendingPathComponent("Movies"))
+            + directorySize(home.appendingPathComponent("Pictures"))
+            + directorySize(home.appendingPathComponent("Music"))
+        let devBytes = directorySize(home.appendingPathComponent("Library/Developer"))
 
         let accounted = appsBytes + docsBytes + downloadsBytes + mediaBytes + devBytes
         let otherBytes = used > accounted ? (used - accounted) : 0
@@ -139,13 +128,21 @@ final class StorageCleanerService: @unchecked Sendable {
             totalBytes: total,
             availableBytes: available,
             usedBytes: used,
-            trashBytes: trashBytes,
-            trashAccessDenied: trashAccessDenied,
+            trashBytes: trash.bytes,
+            trashAccessDenied: trash.accessDenied,
             ssdHealthPercent: smart.health,
             ssdTempCelsius: smart.tempC,
             categories: categories,
             hasBreakdown: true
         )
+    }
+
+    func measureTrash() -> (bytes: UInt64, accessDenied: Bool) {
+        let trashURL = fm.homeDirectoryForCurrentUser.appendingPathComponent(".Trash")
+        guard let entries = try? fm.contentsOfDirectory(at: trashURL, includingPropertiesForKeys: nil, options: []) else {
+            return (0, true)
+        }
+        return (entries.reduce(UInt64(0)) { $0 + directorySize($1) }, false)
     }
 
     func scanJunkCategories() -> [JunkCategory] {
@@ -257,33 +254,27 @@ final class StorageCleanerService: @unchecked Sendable {
 
     // MARK: - Helpers
 
-    func directorySize(_ url: URL, maxDepth: Int = 8) -> UInt64 {
-        var isDir: ObjCBool = false
-        guard fm.fileExists(atPath: url.path, isDirectory: &isDir) else { return 0 }
-        if !isDir.boolValue {
-            let vals = try? url.resourceValues(forKeys: [.totalFileAllocatedSizeKey, .fileSizeKey])
-            return UInt64(vals?.totalFileAllocatedSize ?? vals?.fileSize ?? 0)
-        }
-        guard maxDepth > 0 else { return 0 }
-        var total: UInt64 = 0
-        let keys: [URLResourceKey] = [.totalFileAllocatedSizeKey, .fileSizeKey, .isRegularFileKey, .isSymbolicLinkKey]
-        let keySet = Set(keys)
-        guard let enumerator = fm.enumerator(
-            at: url,
-            includingPropertiesForKeys: keys,
-            options: [],
-            errorHandler: nil
-        ) else { return 0 }
+    /// Allocated size of a file or a whole directory tree, counting hard-linked files once.
+    /// Does not follow symlinks, cross volumes, or download iCloud files.
+    /// Can take several seconds for large trees: keep it off the telemetry queue.
+    func directorySize(_ url: URL) -> UInt64 {
+        guard let path = strdup(url.path) else { return 0 }
+        defer { free(path) }
+        var argv: [UnsafeMutablePointer<CChar>?] = [path, nil]
+        guard let stream = fts_open(&argv, FTS_PHYSICAL | FTS_NOCHDIR | FTS_XDEV, nil) else { return 0 }
+        defer { fts_close(stream) }
 
-        for case let fileURL as URL in enumerator {
-            if enumerator.level > maxDepth {
-                enumerator.skipDescendants()
-                continue
-            }
-            guard let vals = try? fileURL.resourceValues(forKeys: keySet),
-                  vals.isSymbolicLink != true,
-                  vals.isRegularFile == true else { continue }
-            total += UInt64(vals.totalFileAllocatedSize ?? vals.fileSize ?? 0)
+        // Listing a folder that lives only in iCloud would otherwise fetch it.
+        let icloudPolicy = getiopolicy_np(IOPOL_TYPE_VFS_MATERIALIZE_DATALESS_FILES, IOPOL_SCOPE_THREAD)
+        setiopolicy_np(IOPOL_TYPE_VFS_MATERIALIZE_DATALESS_FILES, IOPOL_SCOPE_THREAD, IOPOL_MATERIALIZE_DATALESS_FILES_OFF)
+        defer { setiopolicy_np(IOPOL_TYPE_VFS_MATERIALIZE_DATALESS_FILES, IOPOL_SCOPE_THREAD, max(0, icloudPolicy)) }
+
+        var seenHardLinks = Set<UInt64>() // inodes; FTS_XDEV keeps us on one volume
+        var total: UInt64 = 0
+        while let entry = fts_read(stream) {
+            guard entry.pointee.fts_info == UInt16(FTS_F), let info = entry.pointee.fts_statp else { continue }
+            if info.pointee.st_nlink > 1, !seenHardLinks.insert(UInt64(info.pointee.st_ino)).inserted { continue }
+            total += UInt64(info.pointee.st_blocks) * 512
         }
         return total
     }

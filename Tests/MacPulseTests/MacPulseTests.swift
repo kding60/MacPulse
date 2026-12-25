@@ -1,5 +1,6 @@
 import AppKit
 import SwiftUI
+import CoreWLAN
 import XCTest
 @testable import MacPulse
 
@@ -96,7 +97,7 @@ final class MacPulseTests: XCTestCase {
         XCTAssertEqual(toppedUp.action, .enableCharging)
         XCTAssertTrue(toppedUp.shouldCancelTopUp)
 
-        // Starting or waking above limit (or stopping discharge above limit) holds AC instead of discharging
+        // Starting or waking above limit (or stopping discharge above limit) pauses; it must never keep charging
         let heldAboveLimit = ChargeGovernorPolicy.decideAction(
             percentage: 100,
             isPluggedIn: true,
@@ -106,7 +107,7 @@ final class MacPulseTests: XCTestCase {
             topUpRequested: false,
             holdACAboveLimit: true
         )
-        XCTAssertEqual(heldAboveLimit.action, .enableCharging)
+        XCTAssertEqual(heldAboveLimit.action, .pauseCharging)
 
         // Once at the limit, holdACAboveLimit does not prevent pausing
         let atLimitWithHoldFlag = ChargeGovernorPolicy.decideAction(
@@ -119,6 +120,309 @@ final class MacPulseTests: XCTestCase {
             holdACAboveLimit: true
         )
         XCTAssertEqual(atLimitWithHoldFlag.action, .pauseCharging)
+    }
+
+    func testNativeLimitSnapsToValuesMacOSAccepts() {
+        let available = [80, 85, 90, 95, 100]
+        XCTAssertEqual(NativeChargeLimitPolicy.snap(50, to: available), 80)
+        XCTAssertEqual(NativeChargeLimitPolicy.snap(82, to: available), 80)
+        XCTAssertEqual(NativeChargeLimitPolicy.snap(83, to: available), 85)
+        XCTAssertEqual(NativeChargeLimitPolicy.snap(100, to: available), 100)
+        XCTAssertEqual(NativeChargeLimitPolicy.snap(72, to: []), 72)
+    }
+
+    func testNativeLimitTarget() {
+        typealias Settings = NativeChargeLimitPolicy.Settings
+        XCTAssertEqual(Settings(limiterEnabled: true, limitPercent: 80, topUpRequested: false).targetLimit, 80)
+        XCTAssertEqual(Settings(limiterEnabled: true, limitPercent: 80, topUpRequested: true).targetLimit, 100)
+        XCTAssertEqual(Settings(limiterEnabled: false, limitPercent: 80, topUpRequested: false).targetLimit, 100)
+    }
+
+    func testNativeLimitFollowsSystemSettings() {
+        typealias Settings = NativeChargeLimitPolicy.Settings
+        let on80 = Settings(limiterEnabled: true, limitPercent: 80, topUpRequested: false)
+        let off80 = Settings(limiterEnabled: false, limitPercent: 80, topUpRequested: false)
+        let toppingUp = Settings(limiterEnabled: true, limitPercent: 80, topUpRequested: true)
+        func adopt(_ limit: Int, _ settings: Settings) -> Settings {
+            NativeChargeLimitPolicy.adopt(.limit(limit), into: settings)
+        }
+
+        // A limit chosen in System Settings wins, whether or not our limiter was on
+        let on90 = Settings(limiterEnabled: true, limitPercent: 90, topUpRequested: false)
+        XCTAssertEqual(adopt(90, on80), on90)
+        XCTAssertEqual(adopt(90, off80), on90)
+        // Limit removed in System Settings: switch off but remember the last choice
+        XCTAssertEqual(adopt(100, on80), off80)
+        // Our own Top Up holds 100 and must not read as "limit removed"
+        XCTAssertEqual(adopt(100, toppingUp), toppingUp)
+        // A limit set during Top Up ends it
+        XCTAssertEqual(adopt(90, toppingUp), on90)
+        // Already matching, or temporarily overridden by macOS: unchanged
+        XCTAssertEqual(adopt(80, on80), on80)
+        XCTAssertEqual(NativeChargeLimitPolicy.adopt(.temporarilyOverridden, into: on80), on80)
+        XCTAssertEqual(NativeChargeLimitPolicy.adopt(.unreadable, into: on80), on80)
+    }
+
+    // MARK: Native limit sequences
+
+    private final class FakeLimitDevice: ChargeLimitDevice {
+        var system: SystemChargeLimit
+        var failWrites = false
+        var losesReply = false // the write lands, but is reported as failed
+        var writes: [Int] = []
+        init(_ system: SystemChargeLimit) { self.system = system }
+        func readSystemLimit() -> SystemChargeLimit { system }
+        func apply(limit: Int) -> String? {
+            if failWrites { return "failed" }
+            if system != .limit(limit) { writes.append(limit) }
+            system = .limit(limit)
+            return losesReply ? "failed" : nil
+        }
+    }
+
+    private func makeLimitDefaults() -> UserDefaults {
+        let name = "MacPulseTests-\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: name)!
+        addTeardownBlock { UserDefaults.standard.removePersistentDomain(forName: name) }
+        return defaults
+    }
+
+    private func makeManager(
+        _ device: FakeLimitDevice, _ defaults: UserDefaults, enabled: Bool = true, helper: Bool = false
+    ) -> NativeLimitManager {
+        NativeLimitManager(
+            device: device, limiterEnabled: enabled, limitPercent: 80, wasUsingHelper: helper, defaults: defaults
+        )
+    }
+
+    func testNativeLimitFirstLaunchAdoptsWithoutWriting() {
+        let limited = FakeLimitDevice(.limit(90))
+        let a = makeManager(limited, makeLimitDefaults())
+        XCTAssertEqual(a.handle(.sync(batteryPercent: 60)), .notNeeded)
+        XCTAssertEqual(a.settings, .init(limiterEnabled: true, limitPercent: 90, topUpRequested: false))
+
+        let unlimited = FakeLimitDevice(.limit(100))
+        let b = makeManager(unlimited, makeLimitDefaults())
+        _ = b.handle(.sync(batteryPercent: 60))
+        XCTAssertFalse(b.settings.limiterEnabled)
+        XCTAssertEqual(limited.writes + unlimited.writes, [])
+    }
+
+    func testNativeTopUpRestoresCurrentLimitAndRetriesFailure() {
+        let device = FakeLimitDevice(.limit(80))
+        let manager = makeManager(device, makeLimitDefaults())
+        _ = manager.handle(.sync(batteryPercent: 60))
+        // Changed in System Settings, and Top Up clicked before MacPulse noticed
+        device.system = .limit(90)
+        XCTAssertEqual(manager.handle(.startTopUp), .succeeded)
+        XCTAssertEqual(manager.handle(.sync(batteryPercent: 95)), .notNeeded)
+
+        device.failWrites = true
+        XCTAssertEqual(manager.handle(.sync(batteryPercent: 100)), .failed("failed"))
+        XCTAssertTrue(manager.settings.topUpRequested)
+        device.failWrites = false
+        XCTAssertEqual(manager.handle(.sync(batteryPercent: 100)), .succeeded)
+        XCTAssertEqual(manager.settings, .init(limiterEnabled: true, limitPercent: 90, topUpRequested: false))
+        XCTAssertEqual(device.writes, [100, 90])
+    }
+
+    func testNativeTopUpKeepsLimitWhenStartIsUncertain() {
+        let restored = NativeChargeLimitPolicy.Settings(limiterEnabled: true, limitPercent: 90, topUpRequested: false)
+        let device = FakeLimitDevice(.limit(90))
+        let manager = makeManager(device, makeLimitDefaults())
+        device.losesReply = true
+        XCTAssertEqual(manager.handle(.startTopUp), .succeeded)
+        XCTAssertTrue(manager.settings.topUpRequested)
+        device.losesReply = false
+        _ = manager.handle(.sync(batteryPercent: 100))
+        XCTAssertEqual(manager.settings, restored)
+        XCTAssertEqual(device.system, .limit(90))
+
+        // Neither the write nor the read back got an answer, and macOS turns out to be at 100
+        final class DroppingDevice: ChargeLimitDevice {
+            var system = SystemChargeLimit.limit(90)
+            var isDown = false
+            func readSystemLimit() -> SystemChargeLimit { isDown ? .unreadable : system }
+            func apply(limit: Int) -> String? {
+                system = .limit(limit)
+                if limit == 100 { isDown = true; return "failed" }
+                return nil
+            }
+        }
+        let dropping = DroppingDevice()
+        let other = NativeLimitManager(
+            device: dropping, limiterEnabled: true, limitPercent: 80, wasUsingHelper: false, defaults: makeLimitDefaults()
+        )
+        XCTAssertEqual(other.handle(.startTopUp), .failed("failed"))
+        dropping.isDown = false
+        XCTAssertEqual(other.handle(.sync(batteryPercent: 100)), .succeeded)
+        XCTAssertEqual(other.settings, restored)
+        XCTAssertEqual(dropping.system, .limit(90))
+    }
+
+    func testNativeTopUpInterruptedByCrash() {
+        let device = FakeLimitDevice(.limit(90))
+        let defaults = makeLimitDefaults()
+        let crashed = makeManager(device, defaults)
+        _ = crashed.handle(.startTopUp)
+
+        // Limit untouched since: the Top Up is finished after relaunch
+        let relaunched = makeManager(device, defaults)
+        XCTAssertTrue(relaunched.settings.topUpRequested)
+        XCTAssertEqual(relaunched.handle(.sync(batteryPercent: 100)), .succeeded)
+        XCTAssertEqual(device.system, .limit(90))
+
+        // Limit changed in System Settings meanwhile: that wins
+        _ = relaunched.handle(.startTopUp)
+        device.system = .limit(85)
+        let again = makeManager(device, defaults)
+        XCTAssertEqual(again.handle(.sync(batteryPercent: 100)), .notNeeded)
+        XCTAssertEqual(again.settings, .init(limiterEnabled: true, limitPercent: 85, topUpRequested: false))
+        XCTAssertFalse(makeManager(device, defaults).settings.topUpRequested)
+        XCTAssertEqual(device.writes, [100, 90, 100])
+    }
+
+    func testNativeTopUpCancelQuitAndOverride() {
+        let device = FakeLimitDevice(.limit(90))
+        let manager = makeManager(device, makeLimitDefaults())
+        _ = manager.handle(.startTopUp)
+        _ = manager.handle(.cancelTopUp)
+        XCTAssertEqual(device.system, .limit(90))
+        _ = manager.handle(.startTopUp)
+        XCTAssertEqual(manager.handle(.quit), .succeeded)
+        XCTAssertEqual(device.system, .limit(90))
+
+        // Quitting must not overwrite a limit set during the Top Up
+        _ = manager.handle(.startTopUp)
+        device.system = .limit(85)
+        XCTAssertEqual(manager.handle(.quit), .notNeeded)
+        XCTAssertEqual(device.system, .limit(85))
+        _ = manager.handle(.sync(batteryPercent: 95))
+
+        // "Charge to Full Now" is macOS's own top up: leave it alone
+        device.system = .temporarilyOverridden
+        XCTAssertEqual(manager.handle(.startTopUp), .notNeeded)
+        XCTAssertEqual(manager.handle(.sync(batteryPercent: 100)), .notNeeded)
+        XCTAssertEqual(device.system, .temporarilyOverridden)
+        XCTAssertFalse(manager.settings.topUpRequested)
+    }
+
+    func testNativeLimitCarriesOverHelperLimitOnce() {
+        let device = FakeLimitDevice(.limit(100))
+        let defaults = makeLimitDefaults()
+        device.failWrites = true
+        XCTAssertEqual(makeManager(device, defaults, helper: true).handle(.sync(batteryPercent: 60)), .failed("failed"))
+
+        // Retried on the next launch
+        device.failWrites = false
+        let manager = makeManager(device, defaults, helper: true)
+        XCTAssertEqual(manager.handle(.sync(batteryPercent: 60)), .succeeded)
+        XCTAssertEqual(device.system, .limit(80))
+
+        // Only once: removing the limit in System Settings later sticks
+        device.system = .limit(100)
+        let later = makeManager(device, defaults, helper: true)
+        XCTAssertEqual(later.handle(.sync(batteryPercent: 60)), .notNeeded)
+        XCTAssertFalse(later.settings.limiterEnabled)
+    }
+
+    func testNativeLimitUserChanges() {
+        let device = FakeLimitDevice(.limit(80))
+        let manager = makeManager(device, makeLimitDefaults())
+        XCTAssertEqual(manager.handle(.setLimit(90)), .succeeded)
+        XCTAssertEqual(manager.handle(.setEnabled(false)), .succeeded)
+        XCTAssertEqual(device.system, .limit(100))
+        XCTAssertEqual(manager.handle(.setLimit(85)), .notNeeded)
+        XCTAssertEqual(manager.handle(.setEnabled(true)), .succeeded)
+        XCTAssertEqual(device.system, .limit(85))
+
+        // A failed change goes back to showing what macOS has
+        device.failWrites = true
+        XCTAssertEqual(manager.handle(.setLimit(95)), .failed("failed"))
+        XCTAssertEqual(manager.settings, .init(limiterEnabled: true, limitPercent: 85, topUpRequested: false))
+        XCTAssertEqual(manager.handle(.startTopUp), .failed("failed"))
+        XCTAssertEqual(manager.settings, .init(limiterEnabled: true, limitPercent: 85, topUpRequested: false))
+    }
+
+    func testBatteryHealth() {
+        let json = """
+        {"SPPowerDataType": [
+          {"_name": "spbattery_information",
+           "sppower_battery_health_info": {"sppower_battery_health": "Good", "sppower_battery_health_maximum_capacity": "87%"}},
+          {"_name": "sppower_information"}
+        ]}
+        """
+        XCTAssertEqual(BatteryService.parseMaximumCapacity(Data(json.utf8)), 87)
+        XCTAssertNil(BatteryService.parseMaximumCapacity(Data(#"{"SPPowerDataType": []}"#.utf8)))
+        XCTAssertNil(BatteryService.parseMaximumCapacity(Data()))
+
+        XCTAssertEqual(BatteryService.estimatedHealthPercent(nominal: 7576, rawMax: 7332, design: 8694), 87)
+        XCTAssertEqual(BatteryService.estimatedHealthPercent(nominal: nil, rawMax: 7332, design: 8694), 84)
+        XCTAssertEqual(BatteryService.estimatedHealthPercent(nominal: 9000, rawMax: nil, design: 8694), 100)
+        XCTAssertEqual(BatteryService.estimatedHealthPercent(nominal: nil, rawMax: nil, design: 8694), 100)
+    }
+
+    func testNetworkSpeedIgnoresReconnectedInterfaces() {
+        let moved = SystemTelemetryCollector.bytesTransferred(
+            from: ["en1": (1_000, 500), "en2": (9_000, 9_000)],
+            to: ["en0": (74_000_000_000, 14_000_000_000), "en1": (1_300, 700), "en2": (10, 10)]
+        )
+        XCTAssertEqual(moved.received, 300)
+        XCTAssertEqual(moved.sent, 200)
+    }
+
+    func testWiFiSecurityOnlyRatesKnownStrongTypesAsStrong() {
+        for strong in [CWSecurity.wpa2Personal, .wpa3Personal, .wpa2Enterprise, .wpa3Enterprise, .OWE] {
+            XCTAssertTrue(SystemTelemetryCollector.wifiSecurity(strong).isStrong)
+        }
+        for weak in [CWSecurity.none, .WEP, .dynamicWEP, .wpaPersonal, .wpaEnterprise, .oweTransition, .unknown] {
+            XCTAssertFalse(SystemTelemetryCollector.wifiSecurity(weak).isStrong)
+        }
+    }
+
+    func testDirectorySizeCountsDeepFilesOnce() throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent("MacPulseTests-\(UUID().uuidString)")
+        defer { try? fm.removeItem(at: root) }
+        let deep = (1...12).reduce(root) { $0.appendingPathComponent("d\($1)") }
+        try fm.createDirectory(at: deep, withIntermediateDirectories: true)
+        let file = deep.appendingPathComponent("payload")
+        try Data(repeating: 1, count: 1_000_000).write(to: file)
+
+        let svc = StorageCleanerService()
+        let size = svc.directorySize(root)
+        XCTAssertGreaterThanOrEqual(size, 1_000_000)
+        XCTAssertLessThan(size, 1_100_000)
+        XCTAssertEqual(svc.directorySize(file), size)
+
+        try fm.createSymbolicLink(at: root.appendingPathComponent("link"), withDestinationURL: file)
+        try fm.linkItem(at: file, to: root.appendingPathComponent("hardlink"))
+        XCTAssertEqual(svc.directorySize(root), size)
+        XCTAssertEqual(svc.directorySize(root.appendingPathComponent("missing")), 0)
+    }
+
+    func testHelperArgumentsForDisplaySafeChargingControl() {
+        XCTAssertNil(BatteryService.helperArguments(for: .none, limitPercent: 80, allowAdapterCutoff: true))
+        XCTAssertEqual(
+            BatteryService.helperArguments(for: .enableCharging, limitPercent: 80, allowAdapterCutoff: false),
+            ["charge-on"]
+        )
+        XCTAssertEqual(
+            BatteryService.helperArguments(for: .pauseCharging, limitPercent: 80, allowAdapterCutoff: true),
+            ["charge-off", "80"]
+        )
+        XCTAssertEqual(
+            BatteryService.helperArguments(for: .pauseCharging, limitPercent: 80, allowAdapterCutoff: false),
+            ["charge-off", "80", "--no-adapter-cutoff"]
+        )
+        XCTAssertEqual(
+            BatteryService.helperArguments(for: .pauseCharging, limitPercent: 120, allowAdapterCutoff: false),
+            ["charge-off", "100", "--no-adapter-cutoff"]
+        )
+        XCTAssertEqual(
+            BatteryService.helperArguments(for: .forceDischarge, limitPercent: 80, allowAdapterCutoff: true),
+            ["discharge-on"]
+        )
     }
 
     func testSafeCacheEntryProtection() {

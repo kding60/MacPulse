@@ -70,6 +70,16 @@ final class AppState {
     }
     var dischargeRequested = false
     var topUpRequested = false
+    var limiterDeferredForExternalDisplay = false
+    /// Limits offered by macOS's own charge limit; empty when this Mac needs the SMC helper instead.
+    var nativeChargeLimits: [Int] = []
+    var usesNativeLimit: Bool { !nativeChargeLimits.isEmpty }
+    var canControlCharging: Bool { usesNativeLimit || helperInstalled }
+    /// Set once at first detection. Use only on nativeLimitQueue.
+    @ObservationIgnored private var nativeLimit: NativeLimitManager?
+    @ObservationIgnored private let nativeLimitQueue = DispatchQueue(label: "com.macpulse.native-limit", qos: .userInitiated)
+    /// Bumped on every user action so the result of an earlier request can't undo it on screen.
+    @ObservationIgnored private var nativeRequestGeneration = 0
     @ObservationIgnored private var holdACAboveLimit = true
 
     // Preferences
@@ -86,14 +96,19 @@ final class AppState {
     @ObservationIgnored private let batteryService = BatteryService()
     @ObservationIgnored private let storageService = StorageCleanerService()
     @ObservationIgnored private let telemetryQueue = DispatchQueue(label: "com.macpulse.telemetry", qos: .utility)
+    /// Disk scans take seconds, so they must not hold up charging commands on telemetryQueue, or each other.
+    @ObservationIgnored private let storageQueue = DispatchQueue(label: "com.macpulse.storage", qos: .utility, attributes: .concurrent)
 
     @ObservationIgnored private var popoverTimer: Timer?
     @ObservationIgnored private var powerSourceRunLoopSource: CFRunLoopSource?
     @ObservationIgnored private var lastAppliedSMCAction: SMCAction?
+    @ObservationIgnored private var lastAppliedAllowAdapterCutoff = true
+    @ObservationIgnored private var lastAppliedLimitPercent: Int?
     @ObservationIgnored private var isPopoverOpen = false
     @ObservationIgnored private var isRefreshingTelemetry = false
     @ObservationIgnored private var lastStorageBreakdownAt: Date?
-    @ObservationIgnored private var isRefreshingStorageBreakdown = false
+    var isRefreshingStorageBreakdown = false
+    @ObservationIgnored private var storageChangedDuringRefresh = false
     @ObservationIgnored private var hasRestoredOnQuit = false
 
     var totalReclaimableJunkBytes: UInt64 {
@@ -194,6 +209,10 @@ final class AppState {
         isPopoverOpen = true
         refreshVolumeCapacityInstant()
         refreshFastTelemetry(forceImmediate: true)
+        if usesNativeLimit {
+            smcLastError = nil
+            sendNative(.sync(batteryPercent: battery.percentage))
+        }
 
         popoverTimer?.invalidate()
         let timer = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { [weak self] _ in
@@ -274,18 +293,36 @@ final class AppState {
         }
         guard !isRefreshingStorageBreakdown else { return }
         isRefreshingStorageBreakdown = true
+        storageChangedDuringRefresh = false
         let svc = storageService
-        telemetryQueue.async { [weak self] in
-            let snap = svc.collectStorageOverview()
+        storageQueue.async { [weak self] in
+            // Quick to measure, so show it before the folder scan finishes.
+            let trash = svc.measureTrash()
+            Task { @MainActor [weak self] in
+                guard let self, !self.storageChangedDuringRefresh else { return }
+                self.storage.trashBytes = trash.bytes
+                self.storage.trashAccessDenied = trash.accessDenied
+            }
+            let snap = svc.collectStorageOverview(trash: trash)
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 self.isRefreshingStorageBreakdown = false
+                if self.storageChangedDuringRefresh {
+                    self.refreshStorageBreakdownIfNeeded(force: true)
+                    return
+                }
                 self.lastStorageBreakdownAt = Date()
                 if self.storage != snap {
                     self.storage = snap
                 }
             }
         }
+    }
+
+    /// Call after deleting files: discards the cached breakdown and any scan already under way.
+    private func invalidateStorageBreakdown() {
+        lastStorageBreakdownAt = nil
+        storageChangedDuringRefresh = true
     }
 
     // MARK: - Event-Driven Battery Governor (Zero Idle Timer Wakeups)
@@ -309,6 +346,11 @@ final class AppState {
                 self.refreshBatteryAndGovern(forceApply: true)
             }
         }
+        NotificationCenter.default.addObserver(forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main) { [weak self] _ in
+            Task { @MainActor in
+                self?.refreshBatteryAndGovern(forceApply: true)
+            }
+        }
         NotificationCenter.default.addObserver(forName: NSApplication.willTerminateNotification, object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated {
                 self?.restoreChargingOnQuitIfNeeded()
@@ -316,9 +358,24 @@ final class AppState {
         }
     }
 
+    private static func hasExternalDisplay() -> Bool {
+        NSScreen.screens.contains { screen in
+            guard let num = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber else {
+                return false
+            }
+            return CGDisplayIsBuiltin(CGDirectDisplayID(num.uint32Value)) == 0
+        }
+    }
+
     private func restoreChargingOnQuitIfNeeded() {
-        guard !hasRestoredOnQuit, helperInstalled else { return }
+        guard !hasRestoredOnQuit else { return }
         hasRestoredOnQuit = true
+        if let nativeLimit {
+            // sync lets changes that are still queued finish first
+            nativeLimitQueue.sync { _ = nativeLimit.handle(.quit) }
+            return
+        }
+        guard helperInstalled else { return }
         if lastAppliedSMCAction != .enableCharging {
             _ = batteryService.applySMCAction(.enableCharging)
             lastAppliedSMCAction = .enableCharging
@@ -327,11 +384,35 @@ final class AppState {
 
     func refreshHelperStatus(governAfter: Bool = false) {
         let svc = batteryService
+        let alreadyNative = usesNativeLimit
+        let pausedBySMC = lastAppliedSMCAction == .pauseCharging
         telemetryQueue.async { [weak self] in
             let ok = svc.isHelperInstalled()
+            let native = alreadyNative ? nil : NativeChargeLimiter()
+            if native != nil && ok {
+                // Undo what the SMC helper did, so only macOS controls charging from here on.
+                if pausedBySMC {
+                    svc.applySMCAction(.enableCharging)
+                } else {
+                    // An earlier session's discharge may have left the adapter cut off
+                    svc.restoreAdapter()
+                }
+            }
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 self.helperInstalled = ok
+                if let native, self.nativeLimit == nil {
+                    self.dischargeRequested = false
+                    self.nativeChargeLimits = native.availableLimits
+                    let manager = NativeLimitManager(
+                        device: native,
+                        limiterEnabled: self.limiterEnabled,
+                        limitPercent: NativeChargeLimitPolicy.snap(self.chargeLimitPercent, to: native.availableLimits),
+                        wasUsingHelper: ok
+                    )
+                    self.showNativeSettings(manager.settings)
+                    self.nativeLimit = manager
+                }
                 if governAfter {
                     self.refreshBatteryAndGovern(forceApply: true)
                 }
@@ -351,7 +432,36 @@ final class AppState {
         }
     }
 
+    private func showNativeSettings(_ settings: NativeChargeLimitPolicy.Settings) {
+        if limiterEnabled != settings.limiterEnabled { limiterEnabled = settings.limiterEnabled }
+        if chargeLimitPercent != settings.limitPercent { chargeLimitPercent = settings.limitPercent }
+        if topUpRequested != settings.topUpRequested { topUpRequested = settings.topUpRequested }
+    }
+
+    private func sendNative(_ request: NativeLimitManager.Request) {
+        guard let nativeLimit else { return }
+        if case .sync = request {} else { nativeRequestGeneration += 1 }
+        let generation = nativeRequestGeneration
+        nativeLimitQueue.async { [weak self] in
+            let result = nativeLimit.handle(request)
+            let settings = nativeLimit.settings
+            Task { @MainActor [weak self] in
+                guard let self, self.nativeRequestGeneration == generation else { return }
+                self.showNativeSettings(settings)
+                switch result {
+                case .notNeeded: break
+                case .succeeded: self.smcLastError = nil
+                case .failed(let message): self.smcLastError = message
+                }
+            }
+        }
+    }
+
     private func evaluateChargeGovernor(forceApply: Bool) {
+        if usesNativeLimit {
+            sendNative(.sync(batteryPercent: battery.percentage))
+            return
+        }
         guard helperInstalled else { return }
         if battery.percentage <= chargeLimitPercent {
             holdACAboveLimit = false
@@ -377,16 +487,35 @@ final class AppState {
         }
 
         guard decision.action != .none else { return }
-        if !forceApply && decision.action == lastAppliedSMCAction { return }
+        let hasExternalDisplay = Self.hasExternalDisplay()
+        // Above the limit, only pause in ways that keep AC connected; draining needs an explicit Discharge.
+        let holdingAboveLimit = holdACAboveLimit && battery.percentage > chargeLimitPercent
+        let allowAdapterCutoff = !hasExternalDisplay && !holdingAboveLimit
+        let limitPercent = chargeLimitPercent
+        let pauseConfigChanged = decision.action == .pauseCharging &&
+            (allowAdapterCutoff != lastAppliedAllowAdapterCutoff || limitPercent != lastAppliedLimitPercent)
+        if !forceApply && decision.action == lastAppliedSMCAction && !pauseConfigChanged { return }
 
         lastAppliedSMCAction = decision.action
+        if decision.action == .pauseCharging {
+            lastAppliedAllowAdapterCutoff = allowAdapterCutoff
+            lastAppliedLimitPercent = limitPercent
+        } else {
+            limiterDeferredForExternalDisplay = false
+        }
+
         let svc = batteryService
         let action = decision.action
         telemetryQueue.async { [weak self] in
-            let res = svc.applySMCAction(action)
+            let res = svc.applySMCAction(
+                action,
+                limitPercent: limitPercent,
+                allowAdapterCutoff: allowAdapterCutoff
+            )
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 self.smcLastError = res.ok ? nil : res.error
+                self.limiterDeferredForExternalDisplay = res.deferredForExternalDisplay && hasExternalDisplay
                 if !res.ok {
                     // Allow retry on next user click if write failed
                     self.lastAppliedSMCAction = nil
@@ -397,6 +526,11 @@ final class AppState {
 
     func setLimiterEnabled(_ enabled: Bool) {
         limiterEnabled = enabled
+        if usesNativeLimit {
+            topUpRequested = false
+            sendNative(.setEnabled(enabled))
+            return
+        }
         if !enabled {
             dischargeRequested = false
             topUpRequested = false
@@ -407,7 +541,15 @@ final class AppState {
     }
 
     func setChargeLimit(_ limit: Int) {
-        chargeLimitPercent = min(100, max(50, limit))
+        let clamped = min(100, max(50, limit))
+        if usesNativeLimit {
+            let snapped = NativeChargeLimitPolicy.snap(clamped, to: nativeChargeLimits)
+            guard snapped != chargeLimitPercent else { return }
+            chargeLimitPercent = snapped
+            sendNative(.setLimit(snapped))
+            return
+        }
+        chargeLimitPercent = clamped
         if battery.percentage > chargeLimitPercent && !dischargeRequested {
             holdACAboveLimit = true
         }
@@ -428,6 +570,12 @@ final class AppState {
 
     func toggleTopUp() {
         topUpRequested.toggle()
+        if usesNativeLimit {
+            sendNative(topUpRequested ? .startTopUp : .cancelTopUp)
+            // Ends the Top Up straight away if the battery is already full
+            sendNative(.sync(batteryPercent: battery.percentage))
+            return
+        }
         if topUpRequested {
             dischargeRequested = false
             holdACAboveLimit = false
@@ -478,7 +626,7 @@ final class AppState {
         isScanningJunk = true
         lastFreedBytes = nil
         let svc = storageService
-        telemetryQueue.async { [weak self] in
+        storageQueue.async { [weak self] in
             let cats = svc.scanJunkCategories()
             Task { @MainActor [weak self] in
                 self?.junkCategories = cats
@@ -499,7 +647,7 @@ final class AppState {
                 self?.lastFreedBytes = freed
                 self?.junkCategories = updated
                 self?.isCleaningJunk = false
-                self?.lastStorageBreakdownAt = nil
+                self?.invalidateStorageBreakdown()
                 self?.refreshVolumeCapacityInstant()
             }
         }
@@ -509,8 +657,13 @@ final class AppState {
         let svc = storageService
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             _ = svc.emptyTrash()
+            let trash = svc.measureTrash()
             Task { @MainActor [weak self] in
-                self?.lastStorageBreakdownAt = nil
+                // Show the result now; the full rescan takes several seconds.
+                self?.storage.trashBytes = trash.bytes
+                self?.storage.trashAccessDenied = trash.accessDenied
+                self?.refreshVolumeCapacityInstant()
+                self?.invalidateStorageBreakdown()
                 self?.refreshStorageBreakdownIfNeeded(force: true)
             }
         }

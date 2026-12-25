@@ -175,7 +175,7 @@ private final class AppleSMCClient {
 // MARK: - CLI Commands
 
 private func printStatus(_ smc: AppleSMCClient) {
-    let keys = ["CH0B", "CH0C", "CH0I", "CHTE", "CHTC", "CHIE"]
+    let keys = ["CH0B", "CH0C", "CH0I", "CHTE", "CHTC", "CHIE", "bfD0", "bfE0", "bfF0"]
     var payload: [String: String] = [:]
     for key in keys {
         if let bytes = try? smc.readBytes(key) {
@@ -194,30 +194,136 @@ private func isWritable(_ info: SMCKeyInfoData) -> Bool {
     (info.dataAttributes & 0x40) != 0
 }
 
-private func setCharging(_ smc: AppleSMCClient, enabled: Bool) throws {
-    // 1. Legacy Apple Silicon (macOS 12-15): CH0B + CH0C = 00 enables, 02 pauses.
-    var wroteAny = false
-    let legacyByte: UInt8 = enabled ? 0x00 : 0x02
-    for key in ["CH0B", "CH0C"] {
+private func leUInt32Bytes(_ value: UInt32) -> [UInt8] {
+    let le = value.littleEndian
+    return withUnsafeBytes(of: le) { Array($0) }
+}
+
+private let kExitAdapterCutoffRequired: Int32 = 10
+
+private func trySetFirmwareLimit(_ smc: AppleSMCClient, enabled: Bool, upperPercent: Int, lowerPercent: Int) -> Bool {
+    guard let f0 = try? smc.keyInfo("bfF0"), isWritable(f0),
+          let d0 = try? smc.keyInfo("bfD0"), isWritable(d0), d0.dataSize >= 4,
+          let e0 = try? smc.keyInfo("bfE0"), isWritable(e0), e0.dataSize >= 4 else {
+        return false
+    }
+    do {
+        if enabled {
+            let clampedUpper = UInt32(min(100, max(50, upperPercent)))
+            let clampedLower = UInt32(min(Int(clampedUpper), max(20, lowerPercent)))
+            try smc.writeBytes("bfD0", leUInt32Bytes(clampedUpper), knownInfo: d0)
+            try smc.writeBytes("bfE0", leUInt32Bytes(clampedLower), knownInfo: e0)
+            do {
+                try smc.writeBytes("bfF0", [0x01], knownInfo: f0)
+            } catch {
+                // Roll back threshold registers if activation key is entitlement-gated
+                _ = try? smc.writeBytes("bfD0", leUInt32Bytes(0), knownInfo: d0)
+                _ = try? smc.writeBytes("bfE0", leUInt32Bytes(0), knownInfo: e0)
+                throw error
+            }
+        } else {
+            try smc.writeBytes("bfF0", [0x00], knownInfo: f0)
+            try smc.writeBytes("bfD0", leUInt32Bytes(0), knownInfo: d0)
+            try smc.writeBytes("bfE0", leUInt32Bytes(0), knownInfo: e0)
+        }
+        return true
+    } catch {
+        return false
+    }
+}
+
+private func restoreACAdapter(_ smc: AppleSMCClient) -> Bool {
+    var restoredAny = false
+    for key in ["CH0I", "CHIE"] {
         if let info = try? smc.keyInfo(key), isWritable(info) {
-            try smc.writeBytes(key, [legacyByte], knownInfo: info)
+            if (try? smc.writeBytes(key, [0x00], knownInfo: info)) != nil {
+                restoredAny = true
+            }
+        }
+    }
+    return restoredAny
+}
+
+private func setCharging(
+    _ smc: AppleSMCClient,
+    enabled: Bool,
+    limitPercent: Int = 80,
+    allowAdapterCutoff: Bool = true
+) throws {
+    if enabled {
+        // Restore all writable charging-inhibit, firmware-limit, and adapter-cutoff keys so AC is always re-enabled.
+        var wroteAny = false
+        for key in ["CH0B", "CH0C"] {
+            if let info = try? smc.keyInfo(key), isWritable(info),
+               (try? smc.writeBytes(key, [0x00], knownInfo: info)) != nil {
+                wroteAny = true
+            }
+        }
+        for key in ["CHTE", "CHTC"] {
+            if let info = try? smc.keyInfo(key), isWritable(info), info.dataSize >= 4,
+               (try? smc.writeBytes(key, [0x00, 0x00, 0x00, 0x00], knownInfo: info)) != nil {
+                wroteAny = true
+            }
+        }
+        if trySetFirmwareLimit(smc, enabled: false, upperPercent: 0, lowerPercent: 0) {
             wroteAny = true
         }
+        if restoreACAdapter(smc) {
+            wroteAny = true
+        }
+        guard wroteAny else {
+            throw NSError(domain: "MacPulseSMC", code: 2, userInfo: [NSLocalizedDescriptionKey: "No writable charging SMC key found"])
+        }
+        return
     }
-    if wroteAny { return }
 
-    // 2. Writable 4-byte charge-inhibit key (CHTE / CHTC) if firmware allows writes.
+    // Pausing charging: prefer keys that keep the AC adapter connected (ExternalConnected = Yes)
+    // so clamshell mode and external displays never drop.
+
+    // 1. Legacy Apple Silicon (macOS 12-15): CH0B + CH0C = 02 pauses charging while keeping AC connected.
+    var wroteLegacy = false
+    for key in ["CH0B", "CH0C"] {
+        if let info = try? smc.keyInfo(key), isWritable(info) {
+            if (try? smc.writeBytes(key, [0x02], knownInfo: info)) != nil {
+                wroteLegacy = true
+            }
+        }
+    }
+    if wroteLegacy {
+        _ = restoreACAdapter(smc)
+        print("{\"method\":\"legacy-inhibit\"}")
+        return
+    }
+
+    // 2. Writable 4-byte charge-inhibit key (CHTE / CHTC) if firmware allows writes (keeps AC connected).
     for key in ["CHTE", "CHTC"] {
         if let info = try? smc.keyInfo(key), isWritable(info), info.dataSize >= 4 {
-            try smc.writeBytes(key, enabled ? [0x00, 0x00, 0x00, 0x00] : [0x01, 0x00, 0x00, 0x00], knownInfo: info)
-            return
+            if (try? smc.writeBytes(key, [0x01, 0x00, 0x00, 0x00], knownInfo: info)) != nil {
+                _ = restoreACAdapter(smc)
+                print("{\"method\":\"charge-inhibit\"}")
+                return
+            }
         }
     }
 
-    // 3. macOS Tahoe (26.x) Apple Silicon: CHIE (1-byte adapter inhibit, RW) is the writable control channel.
-    //    0x08 inhibits AC charging/adapter (hysteresis hold/discharge), 0x00 restores normal AC charging.
+    // 3. Modern Apple Silicon firmware SoC limit keys (bfD0 upper, bfE0 lower, bfF0 enable) — keeps AC connected.
+    let lowerPercent = max(20, limitPercent - 2)
+    if trySetFirmwareLimit(smc, enabled: true, upperPercent: limitPercent, lowerPercent: lowerPercent) {
+        _ = restoreACAdapter(smc)
+        print("{\"method\":\"firmware-limit\"}")
+        return
+    }
+
+    // 4. Fallback: CHIE = 0x08 inhibits AC adapter input (ExternalConnected = No).
+    //    If caller disallowed adapter cutoff (e.g., external display / clamshell mode active), restore AC and signal.
     if let info = try? smc.keyInfo("CHIE"), isWritable(info) {
-        try smc.writeBytes("CHIE", [enabled ? 0x00 : 0x08], knownInfo: info)
+        if !allowAdapterCutoff {
+            _ = try? smc.writeBytes("CHIE", [0x00], knownInfo: info)
+            fputs("ADAPTER_CUTOFF_REQUIRED: Only CHIE adapter-cutoff is writable on this macOS version.\n", stderr)
+            exit(kExitAdapterCutoffRequired)
+        }
+        try smc.writeBytes("CHIE", [0x08], knownInfo: info)
+        print("{\"method\":\"adapter-cutoff\"}")
         return
     }
 
@@ -277,7 +383,10 @@ do {
         try setCharging(smc, enabled: true)
     case "charge-off":
         let smc = try AppleSMCClient()
-        try setCharging(smc, enabled: false)
+        let flags = Array(args.dropFirst())
+        let allowAdapterCutoff = !flags.contains("--no-adapter-cutoff")
+        let limitPercent = flags.compactMap { Int($0) }.first ?? 80
+        try setCharging(smc, enabled: false, limitPercent: limitPercent, allowAdapterCutoff: allowAdapterCutoff)
     case "discharge-on":
         let smc = try AppleSMCClient()
         try setDischarging(smc, forced: true)

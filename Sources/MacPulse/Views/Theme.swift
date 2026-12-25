@@ -515,6 +515,19 @@ struct StorageDonutView: View {
 
                 guard totalBytes > 0 else { return }
                 var startDeg = -90.0
+                if categories.isEmpty, totalBytes > availableBytes {
+                    // Breakdown still being measured: show used space without splitting it up.
+                    let used = Double(totalBytes - availableBytes) / Double(totalBytes)
+                    var arc = Path()
+                    arc.addArc(
+                        center: center,
+                        radius: radius,
+                        startAngle: .degrees(startDeg),
+                        endAngle: .degrees(startDeg + used * 360.0),
+                        clockwise: false
+                    )
+                    ctx.stroke(arc, with: .color(PulseTheme.textMuted), style: StrokeStyle(lineWidth: lineWidth, lineCap: .butt))
+                }
                 for cat in categories {
                     let frac = Double(cat.bytes) / Double(totalBytes)
                     let sweep = frac * 360.0

@@ -361,7 +361,14 @@ struct OverviewView: View {
     private var batterySubtitle: String {
         if state.dischargeRequested { return "Discharging to \(state.chargeLimitPercent)%" }
         if state.topUpRequested { return "Topping up to 100%" }
-        if state.limiterEnabled && state.battery.isPluggedIn && state.battery.percentage >= state.chargeLimitPercent {
+        if state.limiterDeferredForExternalDisplay && state.limiterEnabled {
+            return "AC kept on (external display)"
+        }
+        if state.limiterEnabled && state.battery.isPluggedIn && !state.battery.isCharging
+            && state.battery.percentage >= state.chargeLimitPercent {
+            if state.usesNativeLimit && state.battery.percentage > state.chargeLimitPercent {
+                return "Easing down to \(state.chargeLimitPercent)%"
+            }
             return "Paused at \(state.chargeLimitPercent)% limit"
         }
         return state.battery.statusLabel

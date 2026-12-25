@@ -194,6 +194,17 @@ struct CPUDetailView: View {
 struct BatteryDetailView: View {
     let state: AppState
 
+    private var nativeLimitNote: String {
+        let limit = state.chargeLimitPercent
+        if state.limiterEnabled && !state.topUpRequested && state.battery.isPluggedIn && state.battery.percentage > limit {
+            return state.battery.isCharging
+                ? "Limit set to \(limit)%. macOS can take a minute or more to stop charging."
+                : "Not charging. macOS is easing down to \(limit)% with the adapter still connected."
+        }
+        let low = state.nativeChargeLimits.first ?? 80
+        return "Uses the macOS charge limit (\(low)–100% in fixed steps). The adapter stays connected."
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             DetailHeader(title: "Battery & Power") {
@@ -307,14 +318,17 @@ struct BatteryDetailView: View {
                     )
 
                     HStack(spacing: 8) {
-                        PillActionButton(
-                            title: state.dischargeRequested ? "Stop Discharge" : "Discharge to \(state.chargeLimitPercent)%",
-                            systemImage: state.dischargeRequested ? "stop.circle.fill" : "minus.circle",
-                            tint: PulseTheme.amber,
-                            active: state.dischargeRequested,
-                            disabled: !state.helperInstalled || state.battery.percentage <= ChargeGovernorPolicy.safetyFloorPercent
-                        ) {
-                            state.toggleDischarge()
+                        // macOS drains to its own limit by itself, with the adapter still connected.
+                        if !state.usesNativeLimit {
+                            PillActionButton(
+                                title: state.dischargeRequested ? "Stop Discharge" : "Discharge to \(state.chargeLimitPercent)%",
+                                systemImage: state.dischargeRequested ? "stop.circle.fill" : "minus.circle",
+                                tint: PulseTheme.amber,
+                                active: state.dischargeRequested,
+                                disabled: !state.helperInstalled || state.battery.percentage <= ChargeGovernorPolicy.safetyFloorPercent
+                            ) {
+                                state.toggleDischarge()
+                            }
                         }
 
                         PillActionButton(
@@ -322,7 +336,7 @@ struct BatteryDetailView: View {
                             systemImage: state.topUpRequested ? "xmark.circle.fill" : "plus.circle",
                             tint: PulseTheme.emerald,
                             active: state.topUpRequested,
-                            disabled: !state.helperInstalled
+                            disabled: !state.canControlCharging || (state.usesNativeLimit && !state.limiterEnabled)
                         ) {
                             state.toggleTopUp()
                         }
@@ -336,6 +350,16 @@ struct BatteryDetailView: View {
                             Text(smcErr)
                                 .font(.system(size: 10.5))
                                 .foregroundStyle(PulseTheme.coral)
+                        }
+                    } else if state.usesNativeLimit {
+                        HStack(spacing: 6) {
+                            Image(systemName: "info.circle")
+                                .foregroundStyle(PulseTheme.blue)
+                                .font(.system(size: 11))
+                            Text(nativeLimitNote)
+                                .font(.system(size: 10.5))
+                                .foregroundStyle(PulseTheme.textSecondary)
+                                .fixedSize(horizontal: false, vertical: true)
                         }
                     } else if !state.helperInstalled {
                         HStack(spacing: 8) {
@@ -358,6 +382,15 @@ struct BatteryDetailView: View {
                         .padding(.horizontal, 8)
                         .padding(.vertical, 6)
                         .background(PulseTheme.amber.opacity(0.09), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    } else if state.limiterDeferredForExternalDisplay && state.limiterEnabled && !state.topUpRequested {
+                        HStack(spacing: 6) {
+                            Image(systemName: "display")
+                                .foregroundStyle(PulseTheme.amber)
+                                .font(.system(size: 11))
+                            Text("External display connected — AC kept on so displays don't disconnect. Use System Settings → Battery for native 80% limit.")
+                                .font(.system(size: 10.5))
+                                .foregroundStyle(PulseTheme.textSecondary)
+                        }
                     } else if state.limiterEnabled && !state.topUpRequested && state.battery.percentage > state.chargeLimitPercent + 1 {
                         HStack(spacing: 6) {
                             Image(systemName: "info.circle")
@@ -394,6 +427,15 @@ struct StorageDetailView: View {
                     )
 
                     VStack(alignment: .leading, spacing: 7) {
+                        if state.isRefreshingStorageBreakdown && !state.storage.hasBreakdown {
+                            HStack(spacing: 8) {
+                                ProgressView().controlSize(.small)
+                                Text("Measuring folders…")
+                                    .font(.system(size: 11.5))
+                                    .foregroundStyle(PulseTheme.textSecondary)
+                            }
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                        }
                         ForEach(state.storage.categories) { cat in
                             HStack(spacing: 7) {
                                 Circle()
@@ -422,7 +464,7 @@ struct StorageDetailView: View {
                                 .font(.system(size: 12, weight: .semibold))
                                 .foregroundStyle(PulseTheme.textPrimary)
                             Spacer()
-                            Text(state.storage.trashAccessDenied ? "Locked" : Formatters.bytes(state.storage.trashBytes))
+                            Text(state.storage.trashAccessDenied ? "Locked" : state.storage.trashBytes.map(Formatters.bytes) ?? "–")
                                 .font(.system(size: 12, weight: .bold, design: .rounded))
                                 .monospacedDigit()
                                 .foregroundStyle(state.storage.trashAccessDenied ? PulseTheme.amber : PulseTheme.textPrimary)
@@ -437,7 +479,7 @@ struct StorageDetailView: View {
                                 InlineActionButton(
                                     title: "Empty Trash",
                                     tint: PulseTheme.amber,
-                                    disabled: state.storage.trashBytes == 0
+                                    disabled: (state.storage.trashBytes ?? 0) == 0
                                 ) {
                                     state.emptyTrash()
                                 }
