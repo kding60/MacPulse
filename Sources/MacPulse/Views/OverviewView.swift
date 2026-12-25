@@ -4,373 +4,253 @@ import SwiftUI
 struct OverviewView: View {
     let state: AppState
     @State private var footerHover = false
-    @State private var settingsHover = false
+
+    private var health: HealthSummary {
+        HealthSummary.evaluate(
+            cpu: state.cpu, memory: state.memory, battery: state.battery,
+            storage: state.storage, devices: state.bluetoothDevices
+        )
+    }
 
     var body: some View {
         VStack(spacing: 10) {
-            // 2x2 Balanced Interactive Overview Grid (non-lazy HStacks avoid multi-pass popover jitter)
+            header
             HStack(spacing: 10) {
-                // Storage Card
-                PulseCard(isClickable: true) {
-                    VStack(alignment: .leading, spacing: 7) {
-                        HStack(spacing: 6) {
-                            Image(systemName: "internaldrive")
-                                .font(.system(size: 12, weight: .semibold))
-                                .foregroundStyle(PulseTheme.amber)
-                            Text("Macintosh HD")
-                                .font(.system(size: 12.5, weight: .semibold))
-                                .foregroundStyle(PulseTheme.textPrimary)
-                            Spacer()
-                            Image(systemName: "chevron.right")
-                                .font(.system(size: 9.5, weight: .semibold))
-                                .foregroundStyle(PulseTheme.textMuted)
-                        }
-
-                        Text(Formatters.bytes(state.storage.availableBytes))
-                            .font(.system(size: 15, weight: .bold, design: .rounded))
-                            .monospacedDigit()
-                            .foregroundStyle(PulseTheme.amber)
-
-                        MiniMeterBar(
-                            fraction: state.storage.totalBytes > 0
-                                ? Double(state.storage.usedBytes) / Double(state.storage.totalBytes)
-                                : 0,
-                            color: PulseTheme.amber
-                        )
-
-                        HStack {
-                            Text("Available")
-                                .font(.system(size: 10.5))
-                                .foregroundStyle(PulseTheme.textMuted)
-                            Spacer()
-                            InlineActionButton(title: "Free Up", tint: PulseTheme.amber) {
-                                state.navigate(to: .junkCleaner)
-                            }
-                        }
-                    }
-                }
-                .onTapGesture { state.navigate(to: .storage) }
-
-                // Memory Card
-                PulseCard(isClickable: true) {
-                    VStack(alignment: .leading, spacing: 7) {
-                        HStack(spacing: 6) {
-                            Image(systemName: "memorychip")
-                                .font(.system(size: 12, weight: .semibold))
-                                .foregroundStyle(PulseTheme.blue)
-                            Text("Memory")
-                                .font(.system(size: 12.5, weight: .semibold))
-                                .foregroundStyle(PulseTheme.textPrimary)
-                            Spacer()
-                            Image(systemName: "chevron.right")
-                                .font(.system(size: 9.5, weight: .semibold))
-                                .foregroundStyle(PulseTheme.textMuted)
-                        }
-
-                        Text(Formatters.memoryBytes(state.memory.availableBytes))
-                            .font(.system(size: 15, weight: .bold, design: .rounded))
-                            .monospacedDigit()
-                            .foregroundStyle(PulseTheme.textPrimary)
-
-                        MiniMeterBar(
-                            fraction: state.memory.usedPercent / 100.0,
-                            color: state.memory.usedPercent > 82 ? PulseTheme.coral : PulseTheme.blue
-                        )
-
-                        HStack {
-                            Text("Available")
-                                .font(.system(size: 10.5))
-                                .foregroundStyle(PulseTheme.textMuted)
-                            Spacer()
-                            InlineActionButton(
-                                title: state.isPurgingMemory ? "Freeing…" : "Free Up",
-                                tint: PulseTheme.blue,
-                                disabled: state.isPurgingMemory || !state.helperInstalled
-                            ) {
-                                state.purgeMemory()
-                            }
-                        }
-                    }
-                }
-                .onTapGesture { state.navigate(to: .memory) }
+                cpuCard
+                memoryCard
             }
-
             HStack(spacing: 10) {
-                // Battery Card
-                PulseCard(isClickable: true) {
-                    VStack(alignment: .leading, spacing: 7) {
-                        HStack(spacing: 6) {
-                            Image(systemName: batteryIconName)
-                                .font(.system(size: 12, weight: .semibold))
-                                .foregroundStyle(batteryAccent)
-                            Text("Battery")
-                                .font(.system(size: 12.5, weight: .semibold))
-                                .foregroundStyle(PulseTheme.textPrimary)
-                            Spacer()
-                            Image(systemName: "chevron.right")
-                                .font(.system(size: 9.5, weight: .semibold))
-                                .foregroundStyle(PulseTheme.textMuted)
-                        }
-
-                        HStack(alignment: .firstTextBaseline, spacing: 6) {
-                            Text("\(state.battery.percentage)%")
-                                .font(.system(size: 15, weight: .bold, design: .rounded))
-                                .monospacedDigit()
-                                .foregroundStyle(batteryAccent)
-                            if abs(state.battery.watts) > 0.2 {
-                                Text(String(format: "%+.0fW", state.battery.watts))
-                                    .font(.system(size: 10.5, weight: .medium, design: .monospaced))
-                                    .foregroundStyle(PulseTheme.textMuted)
-                            }
-                        }
-
-                        MiniMeterBar(
-                            fraction: Double(state.battery.percentage) / 100.0,
-                            color: batteryAccent
-                        )
-
-                        Text(batterySubtitle)
-                            .font(.system(size: 10.5))
-                            .foregroundStyle(PulseTheme.textSecondary)
-                            .lineLimit(1)
-                    }
-                }
-                .onTapGesture { state.navigate(to: .battery) }
-
-                // CPU Card
-                PulseCard(isClickable: true) {
-                    VStack(alignment: .leading, spacing: 7) {
-                        HStack(spacing: 6) {
-                            Image(systemName: "cpu")
-                                .font(.system(size: 12, weight: .semibold))
-                                .foregroundStyle(PulseTheme.purple)
-                            Text("CPU")
-                                .font(.system(size: 12.5, weight: .semibold))
-                                .foregroundStyle(PulseTheme.textPrimary)
-                            Spacer()
-                            Image(systemName: "chevron.right")
-                                .font(.system(size: 9.5, weight: .semibold))
-                                .foregroundStyle(PulseTheme.textMuted)
-                        }
-
-                        HStack(alignment: .firstTextBaseline, spacing: 6) {
-                            Text(String(format: "%.0f%%", state.cpu.totalPercent))
-                                .font(.system(size: 15, weight: .bold, design: .rounded))
-                                .monospacedDigit()
-                                .foregroundStyle(PulseTheme.textPrimary)
-                            Spacer()
-                            Text(Formatters.temperature(state.cpu.temperatureCelsius, useFahrenheit: state.useFahrenheit))
-                                .font(.system(size: 11.5, weight: .semibold, design: .rounded))
-                                .monospacedDigit()
-                                .foregroundStyle(PulseTheme.textSecondary)
-                        }
-
-                        MiniMeterBar(
-                            fraction: state.cpu.totalPercent / 100.0,
-                            color: state.cpu.totalPercent > 75 ? PulseTheme.coral : PulseTheme.purple
-                        )
-
-                        Text("Load · \(Formatters.uptime(state.cpu.uptimeSeconds)) up")
-                            .font(.system(size: 10.5))
-                            .monospacedDigit()
-                            .foregroundStyle(PulseTheme.textSecondary)
-                            .lineLimit(1)
-                    }
-                }
-                .onTapGesture { state.navigate(to: .cpu) }
+                if state.hasBattery { batteryCard }
+                storageCard
             }
-
-            // Network + Connected Devices Row
             HStack(alignment: .top, spacing: 10) {
-                // Network Card
-                PulseCard(isClickable: true) {
-                    VStack(alignment: .leading, spacing: 6) {
-                        HStack(spacing: 6) {
-                            Image(systemName: state.network.isConnected ? "wifi" : "wifi.slash")
-                                .font(.system(size: 12, weight: .semibold))
-                                .foregroundStyle(state.network.isConnected ? PulseTheme.emerald : PulseTheme.textMuted)
-                            Text(state.network.interfaceLabel)
-                                .font(.system(size: 12.5, weight: .semibold))
-                                .foregroundStyle(PulseTheme.textPrimary)
-                                .lineLimit(1)
-                            Spacer()
-                            Image(systemName: "chevron.right")
-                                .font(.system(size: 9.5, weight: .semibold))
-                                .foregroundStyle(PulseTheme.textMuted)
-                        }
-                        VStack(alignment: .leading, spacing: 3) {
-                            HStack(spacing: 5) {
-                                Image(systemName: "arrow.up")
-                                    .font(.system(size: 9.5, weight: .bold))
-                                    .foregroundStyle(PulseTheme.blue)
-                                Text(Formatters.speed(state.network.uploadBytesPerSec))
-                                    .font(.system(size: 11, design: .monospaced))
-                                    .monospacedDigit()
-                                    .foregroundStyle(PulseTheme.textSecondary)
-                            }
-                            HStack(spacing: 5) {
-                                Image(systemName: "arrow.down")
-                                    .font(.system(size: 9.5, weight: .bold))
-                                    .foregroundStyle(PulseTheme.emerald)
-                                Text(Formatters.speed(state.network.downloadBytesPerSec))
-                                    .font(.system(size: 11, design: .monospaced))
-                                    .monospacedDigit()
-                                    .foregroundStyle(PulseTheme.textSecondary)
-                            }
-                        }
-                        if let res = state.speedTestResult {
-                            Text(String(format: "↓%.0f / ↑%.0f Mbps", res.downloadMbps, res.uploadMbps))
-                                .font(.system(size: 10.5, weight: .semibold, design: .rounded))
-                                .monospacedDigit()
-                                .foregroundStyle(PulseTheme.emerald)
-                        }
-                        Spacer(minLength: 2)
-                        HStack {
-                            Spacer()
-                            InlineActionButton(
-                                title: state.isTestingSpeed ? "Testing…" : "Test Speed",
-                                tint: PulseTheme.emerald,
-                                disabled: state.isTestingSpeed || !state.network.isConnected
-                            ) {
-                                state.runSpeedTest()
-                            }
-                        }
-                    }
-                    .frame(minHeight: 88, alignment: .top)
-                }
-                .onTapGesture { state.navigate(to: .network) }
-
-                // Connected Devices Card
-                PulseCard {
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text("Connected Devices")
-                            .font(.system(size: 12.5, weight: .semibold))
-                            .foregroundStyle(PulseTheme.textPrimary)
-
-                        if state.bluetoothDevices.isEmpty {
-                            Text("No Bluetooth devices")
-                                .font(.system(size: 11))
-                                .foregroundStyle(PulseTheme.textMuted)
-                                .padding(.top, 10)
-                        } else {
-                            VStack(alignment: .leading, spacing: 6) {
-                                ForEach(state.bluetoothDevices.prefix(4)) { dev in
-                                    HStack(spacing: 6) {
-                                        Image(systemName: dev.deviceType)
-                                            .font(.system(size: 11))
-                                            .foregroundStyle(PulseTheme.blue)
-                                            .frame(width: 14)
-                                        Text(dev.name)
-                                            .font(.system(size: 11))
-                                            .foregroundStyle(PulseTheme.textPrimary)
-                                            .lineLimit(1)
-                                        Spacer()
-                                        if let pct = dev.batteryPercent {
-                                            Text("\(pct)%")
-                                                .font(.system(size: 10.5, weight: .semibold, design: .rounded))
-                                                .monospacedDigit()
-                                                .foregroundStyle(pct <= 20 ? PulseTheme.coral : PulseTheme.textSecondary)
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                        Spacer(minLength: 0)
-                    }
-                    .frame(minHeight: 88, alignment: .top)
-                }
+                networkCard
+                devicesCard
             }
+            junkButton
+        }
+    }
 
-            // Bottom Junk Cleaner & Settings Footer
-            HStack(spacing: 8) {
-                Button {
-                    state.navigate(to: .junkCleaner)
-                } label: {
-                    HStack(spacing: 7) {
-                        Image(systemName: "sparkles")
-                            .font(.system(size: 12, weight: .semibold))
-                            .foregroundStyle(PulseTheme.emerald)
-                        if state.isScanningJunk {
-                            Text("Scanning junk…")
-                                .font(.system(size: 12, weight: .medium))
-                                .foregroundStyle(PulseTheme.textSecondary)
-                        } else if state.totalReclaimableJunkBytes > 0 {
-                            Text("Clean up to \(Formatters.bytes(state.totalReclaimableJunkBytes)) of Junk")
-                                .font(.system(size: 12, weight: .semibold))
-                                .monospacedDigit()
-                                .foregroundStyle(PulseTheme.textPrimary)
-                        } else {
-                            Text("Scan & Clean Junk")
-                                .font(.system(size: 12, weight: .semibold))
-                                .foregroundStyle(PulseTheme.textPrimary)
-                        }
-                        Spacer()
-                        Image(systemName: "chevron.right")
-                            .font(.system(size: 10, weight: .semibold))
-                            .foregroundStyle(PulseTheme.textMuted)
-                    }
-                    .padding(.horizontal, 11)
-                    .padding(.vertical, 8)
-                    .background(
-                        RoundedRectangle(cornerRadius: 13, style: .continuous)
-                            .fill(footerHover ? PulseTheme.cardHover : PulseTheme.cardFill)
-                    )
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 13, style: .continuous)
-                            .stroke(PulseTheme.cardBorderTop.opacity(0.7), lineWidth: 0.8)
-                    )
-                }
-                .buttonStyle(.plain)
-                .onHover { footerHover = $0 }
+    // MARK: Header
 
-                Button {
-                    state.navigate(to: .settings)
-                } label: {
-                    Image(systemName: "gearshape.fill")
-                        .font(.system(size: 13.5))
-                        .foregroundStyle(settingsHover ? PulseTheme.textPrimary : PulseTheme.textSecondary)
-                        .frame(width: 34, height: 34)
-                        .background(
-                            RoundedRectangle(cornerRadius: 13, style: .continuous)
-                                .fill(settingsHover ? PulseTheme.cardHover : PulseTheme.cardFill)
-                        )
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 13, style: .continuous)
-                                .stroke(PulseTheme.cardBorderTop.opacity(0.7), lineWidth: 0.8)
-                        )
+    private var header: some View {
+        ZStack(alignment: .topLeading) {
+            PulseTraceView(samples: state.cpu.history, tint: health.level.tint ?? PulseTheme.emerald)
+                .frame(height: 46)
+                .padding(.top, 38)
+            HStack(alignment: .top) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(health.title)
+                        .font(.system(size: 19, weight: .semibold))
+                        .foregroundStyle(headlineColor)
+                    Text(health.detail)
+                        .font(.system(size: 12))
+                        .monospacedDigit()
+                        .foregroundStyle(PulseTheme.textSecondary)
                 }
-                .buttonStyle(.plain)
-                .onHover { settingsHover = $0 }
-                .help("Settings")
+                .lineLimit(1)
+                .accessibilityElement(children: .combine)
+                Spacer()
+                IconButton(systemImage: "gearshape", label: "Settings") { state.navigate(to: .settings) }
             }
         }
+        .padding(.horizontal, 2)
+        .padding(.bottom, 2)
+    }
+
+    private var headlineColor: Color {
+        health.level.tint ?? PulseTheme.textPrimary
+    }
+
+    // MARK: Readings
+
+    private var cpuCard: some View {
+        ReadingCard(
+            systemImage: "cpu", title: "CPU",
+            value: String(format: "%.0f", state.cpu.totalPercent), unit: "%",
+            trailing: Formatters.temperature(state.cpu.temperatureCelsius, useFahrenheit: state.useFahrenheit),
+            fraction: state.cpu.totalPercent / 100,
+            level: state.cpu.isThrottledByHeat ? .critical : (state.cpu.totalPercent >= 85 ? .warning : .good),
+            caption: state.cpu.isThrottledByHeat ? "Slowed down by heat" : (state.cpu.totalPercent >= 85 ? "Working hard" : "Plenty to spare")
+        ) { state.navigate(to: .cpu) }
+    }
+
+    private var memoryCard: some View {
+        let free = Formatters.split(Formatters.memoryBytes(state.memory.availableBytes))
+        return ReadingCard(
+            systemImage: "memorychip", title: "Memory",
+            value: free.value, unit: "\(free.unit) free",
+            fraction: state.memory.usedPercent / 100,
+            level: state.memory.pressure.level,
+            caption: state.memory.pressure.label
+        ) { state.navigate(to: .memory) }
+    }
+
+    private var batteryCard: some View {
+        ReadingCard(
+            systemImage: batteryIconName, title: "Battery",
+            value: "\(state.battery.percentage)", unit: "%",
+            trailing: state.battery.timeRemainingText,
+            fraction: Double(state.battery.percentage) / 100,
+            level: state.dischargeRequested || (state.needsHelperUpdate && state.limiterEnabled) ? .warning : HealthSummary.batteryLevel(state.battery),
+            caption: state.batteryStatusText
+        ) { state.navigate(to: .battery) }
+    }
+
+    private var storageCard: some View {
+        let free = Formatters.split(Formatters.bytes(state.storage.availableBytes))
+        let total = Double(max(state.storage.totalBytes, 1))
+        let usedFraction = Double(state.storage.usedBytes) / total
+        return ReadingCard(
+            systemImage: "internaldrive", title: "Storage",
+            value: free.value, unit: "\(free.unit) free",
+            fraction: usedFraction,
+            level: HealthSummary.storageLevel(state.storage),
+            caption: HealthSummary.storageLevel(state.storage) != .good
+                ? String(format: "Almost full, %.0f%% used", min(99, usedFraction * 100))
+                : "of \(Formatters.bytes(state.storage.totalBytes))"
+        ) { state.navigate(to: .storage) }
     }
 
     private var batteryIconName: String {
-        if state.dischargeRequested { return "battery.50" }
         if state.battery.isCharging { return "battery.100.bolt" }
-        return "battery.100"
-    }
-
-    private var batteryAccent: Color {
-        if state.dischargeRequested { return PulseTheme.amber }
-        if state.battery.percentage <= 20 { return PulseTheme.coral }
-        return PulseTheme.emerald
-    }
-
-    private var batterySubtitle: String {
-        if state.dischargeRequested { return "Discharging to \(state.chargeLimitPercent)%" }
-        if state.topUpRequested { return "Topping up to 100%" }
-        if state.limiterDeferredForExternalDisplay && state.limiterEnabled {
-            return "AC kept on (external display)"
+        switch state.battery.percentage {
+        case ..<13: return "battery.0"
+        case ..<38: return "battery.25"
+        case ..<63: return "battery.50"
+        case ..<88: return "battery.75"
+        default: return "battery.100"
         }
-        if state.limiterEnabled && state.battery.isPluggedIn && !state.battery.isCharging
-            && state.battery.percentage >= state.chargeLimitPercent {
-            if state.usesNativeLimit && state.battery.percentage > state.chargeLimitPercent {
-                return "Easing down to \(state.chargeLimitPercent)%"
+    }
+
+    // MARK: Network and devices
+
+    private var networkCard: some View {
+        PulseCard(isClickable: true) {
+            VStack(alignment: .leading, spacing: 8) {
+                CardTitle(
+                    systemImage: state.network.isConnected ? "wifi" : "wifi.slash",
+                    title: state.network.interfaceLabel
+                )
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel("\(state.network.interfaceLabel), network details")
+                .accessibilityAddTraits(.isButton)
+                .accessibilityAction { state.navigate(to: .network) }
+                VStack(alignment: .leading, spacing: 4) {
+                    speedRow("arrow.down", state.network.downloadBytesPerSec, "Download")
+                    speedRow("arrow.up", state.network.uploadBytesPerSec, "Upload")
+                }
+                Spacer(minLength: 0)
+                HStack {
+                    InlineActionButton(
+                        title: state.isTestingSpeed ? "Testing…" : "Test speed",
+                        disabled: state.isTestingSpeed || !state.network.isConnected
+                    ) { state.runSpeedTest() }
+                    Spacer(minLength: 4)
+                    if let result = state.speedTestResult, !state.isTestingSpeed {
+                        Text(String(format: "↓ %.0f Mbps", result.downloadMbps))
+                            .font(.system(size: 11))
+                            .monospacedDigit()
+                            .foregroundStyle(PulseTheme.textMuted)
+                            .help("Download speed in your last test")
+                            .accessibilityLabel(String(format: "Last test %.0f megabits per second down", result.downloadMbps))
+                    }
+                }
             }
-            return "Paused at \(state.chargeLimitPercent)% limit"
+            .frame(height: 94, alignment: .top)
         }
-        return state.battery.statusLabel
+        .onTapGesture { state.navigate(to: .network) }
+        .accessibilityElement(children: .contain)
+    }
+
+    private func speedRow(_ icon: String, _ bytesPerSecond: Double, _ label: String) -> some View {
+        HStack(spacing: 6) {
+            Image(systemName: icon)
+                .font(.system(size: 9.5, weight: .bold))
+                .foregroundStyle(PulseTheme.textMuted)
+                .frame(width: 12)
+            Text(Formatters.speed(bytesPerSecond))
+                .font(.system(size: 13, weight: .medium))
+                .monospacedDigit()
+                .foregroundStyle(PulseTheme.textPrimary)
+        }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("\(label) \(Formatters.speed(bytesPerSecond))")
+    }
+
+    private var devicesCard: some View {
+        PulseCard {
+            VStack(alignment: .leading, spacing: 8) {
+                CardTitle(systemImage: "dot.radiowaves.left.and.right", title: "Devices", showsChevron: false)
+                if state.bluetoothDevices.isEmpty {
+                    Text("Bluetooth devices you connect appear here with their battery level.")
+                        .font(.system(size: 11))
+                        .foregroundStyle(PulseTheme.textMuted)
+                        .fixedSize(horizontal: false, vertical: true)
+                } else {
+                    VStack(alignment: .leading, spacing: 5) {
+                        ForEach(state.bluetoothDevices.prefix(4)) { device in
+                            HStack(spacing: 7) {
+                                Image(systemName: device.deviceType)
+                                    .font(.system(size: 11))
+                                    .foregroundStyle(PulseTheme.textMuted)
+                                    .frame(width: 17)
+                                Text(device.name)
+                                    .font(.system(size: 11.5))
+                                    .foregroundStyle(PulseTheme.textPrimary)
+                                    .lineLimit(1)
+                                Spacer(minLength: 4)
+                                if let percent = device.batteryPercent {
+                                    Text("\(percent)%")
+                                        .font(.system(size: 11.5, weight: .medium))
+                                        .monospacedDigit()
+                                        .foregroundStyle(percent <= 15 ? PulseTheme.amber : PulseTheme.textSecondary)
+                                }
+                            }
+                            .accessibilityElement(children: .combine)
+                        }
+                    }
+                }
+            }
+            .frame(height: 94, alignment: .top)
+        }
+    }
+
+    // MARK: Junk
+
+    private var junkButton: some View {
+        Button { state.navigate(to: .junkCleaner) } label: {
+            HStack(spacing: 8) {
+                Image(systemName: "sparkles")
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(PulseTheme.textSecondary)
+                    .frame(width: 17)
+                Text(junkTitle)
+                    .font(.system(size: 12, weight: .medium))
+                    .monospacedDigit()
+                    .foregroundStyle(PulseTheme.textPrimary)
+                Spacer()
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 9, weight: .semibold))
+                    .foregroundStyle(PulseTheme.textMuted)
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 9)
+            .background(
+                RoundedRectangle(cornerRadius: PulseTheme.cardRadius, style: .continuous)
+                    .fill(footerHover ? PulseTheme.cardHover : PulseTheme.cardFill)
+            )
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .onHover { footerHover = $0 }
+    }
+
+    private var junkTitle: String {
+        if state.isScanningJunk { return "Looking for junk files…" }
+        if state.totalReclaimableJunkBytes > 0 {
+            return "Review \(Formatters.bytes(state.totalReclaimableJunkBytes)) of junk files"
+        }
+        return "Find junk files"
     }
 }

@@ -18,7 +18,8 @@ let package = Package(
                 .linkedFramework("IOKit"),
                 .linkedFramework("IOBluetooth"),
                 .linkedFramework("CoreWLAN"),
-                .linkedFramework("ServiceManagement")
+                .linkedFramework("ServiceManagement"),
+                .linkedFramework("SystemConfiguration")
             ]
         ),
         .executableTarget(
@@ -30,7 +31,7 @@ let package = Package(
         ),
         .testTarget(
             name: "MacPulseTests",
-            dependencies: ["MacPulse"],
+            dependencies: ["MacPulse", "MacPulseSMC"],
             path: "Tests/MacPulseTests"
         )
     ]

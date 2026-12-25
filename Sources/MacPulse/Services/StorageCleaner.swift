@@ -20,6 +20,9 @@ struct StorageSnapshot: Equatable, Sendable {
     let ssdTempCelsius: Double?
     let categories: [StorageCategory]
     let hasBreakdown: Bool
+    /// Free without macOS clearing anything; `availableBytes` also counts what it can clear on demand.
+    var freeNowBytes: UInt64 = 0
+    var purgeableBytes: UInt64 { availableBytes > freeNowBytes ? availableBytes - freeNowBytes : 0 }
 
     static let empty = StorageSnapshot(
         totalBytes: 0, availableBytes: 0, usedBytes: 0, trashBytes: nil,
@@ -42,7 +45,7 @@ struct JunkCategory: Identifiable, Sendable {
 final class StorageCleanerService: @unchecked Sendable {
     private let fm = FileManager.default
 
-    /// Protected or separately-managed entries inside ~/Library/Caches that must not be swept by generic User App Caches.
+    /// Protected or separately-managed entries inside ~/Library/Caches that must not be swept by the generic app caches.
     private static let protectedCachePrefixes = [
         "com.apple.",
         "CloudKit",
@@ -56,6 +59,10 @@ final class StorageCleanerService: @unchecked Sendable {
         "pip",
         "ms-playwright"
     ]
+
+    static func isCrashReportFolder(name: String) -> Bool {
+        name == "CrashReporter" || name.hasPrefix("DiagnosticReports")
+    }
 
     static func isSafeCacheEntry(name: String) -> Bool {
         if name.isEmpty || name == "." || name == ".." { return false }
@@ -88,7 +95,8 @@ final class StorageCleanerService: @unchecked Sendable {
             ssdHealthPercent: previous.ssdHealthPercent,
             ssdTempCelsius: previous.ssdTempCelsius,
             categories: previous.categories,
-            hasBreakdown: previous.hasBreakdown
+            hasBreakdown: previous.hasBreakdown,
+            freeNowBytes: UInt64(max(0, values?.volumeAvailableCapacity ?? 0))
         )
     }
 
@@ -114,12 +122,12 @@ final class StorageCleanerService: @unchecked Sendable {
         let otherBytes = used > accounted ? (used - accounted) : 0
 
         let categories: [StorageCategory] = [
-            StorageCategory(id: "apps", name: "Applications", bytes: appsBytes, colorHex: "#FF5A79"),
-            StorageCategory(id: "docs", name: "Documents", bytes: docsBytes, colorHex: "#5B8CFF"),
-            StorageCategory(id: "media", name: "Media", bytes: mediaBytes, colorHex: "#2EE59D"),
-            StorageCategory(id: "downloads", name: "Downloads", bytes: downloadsBytes, colorHex: "#F5C542"),
-            StorageCategory(id: "dev", name: "Developer", bytes: devBytes, colorHex: "#B56BFF"),
-            StorageCategory(id: "other", name: "System & Other", bytes: otherBytes, colorHex: "#D8D6E8")
+            StorageCategory(id: "apps", name: "Applications", bytes: appsBytes, colorHex: "#5C95FF"),
+            StorageCategory(id: "docs", name: "Documents", bytes: docsBytes, colorHex: "#56C7DE"),
+            StorageCategory(id: "media", name: "Media", bytes: mediaBytes, colorHex: "#3DDBA3"),
+            StorageCategory(id: "downloads", name: "Downloads", bytes: downloadsBytes, colorHex: "#D3A6FF"),
+            StorageCategory(id: "dev", name: "Developer", bytes: devBytes, colorHex: "#A08CFF"),
+            StorageCategory(id: "other", name: "System and other", bytes: otherBytes, colorHex: "#7B80A0")
         ].filter { $0.bytes > 0 }
 
         let smart = readNVMeSMART()
@@ -133,7 +141,8 @@ final class StorageCleanerService: @unchecked Sendable {
             ssdHealthPercent: smart.health,
             ssdTempCelsius: smart.tempC,
             categories: categories,
-            hasBreakdown: true
+            hasBreakdown: true,
+            freeNowBytes: base.freeNowBytes
         )
     }
 
@@ -149,14 +158,14 @@ final class StorageCleanerService: @unchecked Sendable {
         let home = fm.homeDirectoryForCurrentUser
         var items: [JunkCategory] = []
 
-        // 1. User App Caches (excluding protected Apple system caches)
+        // 1. App caches (excluding protected Apple system caches)
         let cachesDir = home.appendingPathComponent("Library/Caches")
         if let entries = try? fm.contentsOfDirectory(at: cachesDir, includingPropertiesForKeys: nil, options: []) {
             let safeEntries = entries.filter { Self.isSafeCacheEntry(name: $0.lastPathComponent) }
             let total = safeEntries.reduce(UInt64(0)) { $0 + directorySize($1) }
             items.append(JunkCategory(
                 id: "user_caches",
-                name: "User App Caches",
+                name: "App caches",
                 subtitle: "~/Library/Caches (non-Apple)",
                 paths: safeEntries,
                 bytes: total,
@@ -164,14 +173,15 @@ final class StorageCleanerService: @unchecked Sendable {
             ))
         }
 
-        // 2. User Logs
+        // 2. User Logs (keeping crash reports, which are not regenerable)
         let logsDir = home.appendingPathComponent("Library/Logs")
-        if let entries = try? fm.contentsOfDirectory(at: logsDir, includingPropertiesForKeys: nil, options: []) {
+        if let entries = try? fm.contentsOfDirectory(at: logsDir, includingPropertiesForKeys: nil, options: [])
+            .filter({ !Self.isCrashReportFolder(name: $0.lastPathComponent) }) {
             let total = entries.reduce(UInt64(0)) { $0 + directorySize($1) }
             items.append(JunkCategory(
                 id: "user_logs",
-                name: "Application Logs",
-                subtitle: "~/Library/Logs",
+                name: "App logs",
+                subtitle: "~/Library/Logs (keeps crash reports)",
                 paths: entries,
                 bytes: total,
                 isSelected: true
@@ -185,19 +195,19 @@ final class StorageCleanerService: @unchecked Sendable {
             items.append(JunkCategory(
                 id: "trash",
                 name: "Trash",
-                subtitle: "~/.Trash",
+                subtitle: "Your deleted files, not regenerable",
                 paths: entries,
                 bytes: total,
-                isSelected: true
+                isSelected: false
             ))
         }
 
         // 4. Optional Developer Caches (only shown if present on disk)
         let devTargets: [(id: String, name: String, relPath: String)] = [
             ("xcode_dd", "Xcode DerivedData", "Library/Developer/Xcode/DerivedData"),
-            ("homebrew", "Homebrew Cache", "Library/Caches/Homebrew"),
-            ("npm", "npm Cache", ".npm/_cacache"),
-            ("pip", "pip Cache", "Library/Caches/pip")
+            ("homebrew", "Homebrew cache", "Library/Caches/Homebrew"),
+            ("npm", "npm cache", ".npm/_cacache"),
+            ("pip", "pip cache", "Library/Caches/pip")
         ]
 
         for target in devTargets {

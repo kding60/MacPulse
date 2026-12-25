@@ -1,5 +1,6 @@
 import Foundation
 import IOKit
+import IOKit.ps
 
 // MARK: - AppleSMC Structs (Exact 80-byte C ABI layout)
 
@@ -342,6 +343,67 @@ private func setDischarging(_ smc: AppleSMCClient, forced: Bool) throws {
     }
 }
 
+// MARK: - Hold Watcher
+
+private let safetyFloorPercent = 20
+
+private let ownerPath = "/var/run/macpulse-smc.owner"
+
+/// The keys on this Mac that can pause charging or cut the adapter off. Looks three times, as a lookup can fail.
+private func findHoldKeys(_ smc: AppleSMCClient) -> Set<String> {
+    var found: Set<String> = []
+    for attempt in 0..<3 {
+        if attempt > 0 { usleep(200_000) }
+        for key in ["CH0B", "CH0C", "CHTE", "CHTC", "bfF0", "CH0I", "CHIE"] {
+            if let info = try? smc.keyInfo(key), isWritable(info) { found.insert(key) }
+        }
+    }
+    return found
+}
+
+private func batteryPercent() -> Int? {
+    guard let info = IOPSCopyPowerSourcesInfo()?.takeRetainedValue(),
+          let sources = IOPSCopyPowerSourcesList(info)?.takeRetainedValue() as? [CFTypeRef] else { return nil }
+    for source in sources {
+        guard let details = IOPSGetPowerSourceDescription(info, source)?.takeUnretainedValue() as? [String: Any],
+              details[kIOPSTypeKey] as? String == kIOPSInternalBatteryType,
+              let current = details[kIOPSCurrentCapacityKey] as? Int,
+              let maximum = details[kIOPSMaxCapacityKey] as? Int, maximum > 0 else { continue }
+        return current * 100 / maximum
+    }
+    return nil
+}
+
+/// Call after pausing charging or cutting the adapter off for the app `owner`.
+private func startWatcher(owner: pid_t?, _ smc: AppleSMCClient) throws {
+    guard let owner else { return }
+    if let path = HoldWatcher.executablePath(),
+       HoldWatcher.spawnDetached(path: path, arguments: ["watch", "\(owner)"]) { return }
+    try setCharging(smc, enabled: true)
+    throw NSError(domain: "MacPulseSMC", code: 4, userInfo: [NSLocalizedDescriptionKey: "Could not start the charging safety watcher"])
+}
+
+private func runWatcher(owner: pid_t) throws {
+    let lockPath = "/var/run/macpulse-smc-\(owner).lock"
+    guard HoldWatcher.acquireLock(path: lockPath) else { return }
+    var client = try? AppleSMCClient()
+    for _ in 0..<30 where client == nil {
+        sleep(1)
+        client = try? AppleSMCClient()
+    }
+    guard let smc = client else { throw NSError(domain: "MacPulseSMC", code: 5, userInfo: [NSLocalizedDescriptionKey: "Could not open the SMC"]) }
+    let keys = findHoldKeys(smc)
+    HoldWatcher.run(
+        owner: owner,
+        // A key that can't be read may well be holding: assume so and try again.
+        isHeld: { keys.contains { key in (try? smc.readBytes(key))?.contains { $0 != 0 } ?? true } },
+        isAtSafetyFloor: { (batteryPercent() ?? 100) <= safetyFloorPercent },
+        isReplaced: { HoldWatcher.isReplaced(owner: owner, path: ownerPath) },
+        release: { try? setCharging(smc, enabled: true) }
+    )
+    if kill(owner, 0) != 0 { unlink(lockPath) }
+}
+
 private func runPurge() throws {
     let proc = Process()
     proc.executableURL = URL(fileURLWithPath: "/usr/sbin/purge")
@@ -354,14 +416,27 @@ private func runPurge() throws {
 
 // MARK: - Entry Point
 
-let args = Array(CommandLine.arguments.dropFirst())
+var args = Array(CommandLine.arguments.dropFirst())
+var owner: pid_t?
+if let index = args.firstIndex(of: "--owner"), index + 1 < args.count {
+    owner = pid_t(args[index + 1]).flatMap { $0 > 1 ? $0 : nil }
+    args.removeSubrange(index...(index + 1))
+}
 guard let command = args.first else {
-    fputs("Usage: macpulse-smc <status|charge-on|charge-off|discharge-on|discharge-off|purge>\n", stderr)
+    fputs("Usage: macpulse-smc <version|status|charge-on|charge-off|discharge-on|discharge-off|purge>\n", stderr)
     exit(2)
 }
 
 do {
     switch command {
+    case "version":
+        print(helperVersion)
+    case "watch":
+        guard args.count > 1, let pid = pid_t(args[1]), pid > 1 else {
+            fputs("Usage: macpulse-smc watch <pid>\n", stderr)
+            exit(2)
+        }
+        try runWatcher(owner: pid)
     case "status":
         let smc = try AppleSMCClient()
         printStatus(smc)
@@ -386,10 +461,14 @@ do {
         let flags = Array(args.dropFirst())
         let allowAdapterCutoff = !flags.contains("--no-adapter-cutoff")
         let limitPercent = flags.compactMap { Int($0) }.first ?? 80
+        if let owner { HoldWatcher.recordOwner(owner, path: ownerPath) }
         try setCharging(smc, enabled: false, limitPercent: limitPercent, allowAdapterCutoff: allowAdapterCutoff)
+        try startWatcher(owner: owner, smc)
     case "discharge-on":
         let smc = try AppleSMCClient()
+        if let owner { HoldWatcher.recordOwner(owner, path: ownerPath) }
         try setDischarging(smc, forced: true)
+        try startWatcher(owner: owner, smc)
     case "discharge-off":
         let smc = try AppleSMCClient()
         try setDischarging(smc, forced: false)

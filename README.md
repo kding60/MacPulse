@@ -24,12 +24,12 @@
 
 ## Features
 
-- **System Overview & Drill-Down Modals**
-  - **CPU**: Live rolling User/System sparkline, Apple Silicon die temperature (`IOHIDEventSystemClient`), uptime, and top application consumers with one-click Quit.
+- **Overview**: a one-line verdict on how your Mac is doing, a live CPU trace, and a page with folded-away **Details** for each reading.
+  - **CPU**: Live User/System chart, Apple Silicon die temperature (`IOHIDEventSystemClient`), uptime, the top five apps or every running process, with Quit for apps. Details: load per core, GPU, load average, cooling.
   - **Battery & Charge Limiter**: Segmented charge ring, cycle count, health %, temperature, live wattage, 50%–100% charge limit slider, **Discharge**, and **Top Up** (uses the native macOS charge limit on macOS 26.4+, 80–100%, which keeps the adapter and external displays connected; falls back to Apple Silicon SMC keys elsewhere).
   - **Storage & Safe Junk Cleaner**: Category donut breakdown, Trash, and selective cleaning of safe regenerable caches, logs, and opt-in developer caches (Xcode `DerivedData`, Homebrew, npm, pip).
-  - **Memory**: App / Wired / Compressed breakdown, **Free Up** (`purge`), and top RAM consumers with Quit.
-  - **Network**: Local IP, Wi-Fi security rating (`WPA3` / `WPA2`), RSSI, live Download/Upload sparklines, and built-in speed test (`networkQuality`).
+  - **Memory**: macOS memory pressure, App / Wired / Compressed breakdown, **Free up** (`purge`), and top apps or every process. Details: cached files and swap.
+  - **Network**: Wi-Fi security rating (`WPA3` / `WPA2`), live Download/Upload charts, and built-in speed test (`networkQuality`). Details: channel, link speed, signal, local IP, router and DNS.
   - **Connected Devices**: Paired & connected Bluetooth peripherals with live battery percentages.
 - **Minimal Battery Impact**: Event-driven `IOPSNotificationCreateRunLoopSource` (zero idle background timer wakeups), popover-gated telemetry polling, `@Observable` fine-grained view updates, and cached icons/telemetry.
 
@@ -57,7 +57,7 @@ open /Applications/MacPulse.app
 ```
 
 ### Enable Battery Charge Limiter & Memory Free Up
-Open **MacPulse → Battery** (or **Settings**) and click **Install Helper…** — macOS will prompt for your administrator password / Touch ID once to install `/usr/local/bin/macpulse-smc` with a scoped `sudoers.d` rule.
+Open **MacPulse → Battery** (or **Settings**) and click **Install helper…** (or **Install…** in Settings) — macOS will prompt for your administrator password / Touch ID once to install `/usr/local/bin/macpulse-smc` with a scoped `sudoers.d` rule.
 
 ---
 

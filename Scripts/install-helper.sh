@@ -20,9 +20,9 @@ CURRENT_USER="${SUDO_USER:-$USER}"
 
 echo "Installing macpulse-smc to $TARGET_BIN for user '$CURRENT_USER'..."
 sudo mkdir -p /usr/local/bin
-sudo cp "$HELPER_SRC" "$TARGET_BIN"
-sudo chown root:wheel "$TARGET_BIN"
-sudo chmod 755 "$TARGET_BIN"
+# Swap the file in one step: overwriting a running signed binary makes macOS kill it.
+sudo install -o root -g wheel -m 755 "$HELPER_SRC" "$TARGET_BIN.new"
+sudo mv -f "$TARGET_BIN.new" "$TARGET_BIN"
 
 TMP_SUDOERS="$(mktemp)"
 cat > "$TMP_SUDOERS" << EOF

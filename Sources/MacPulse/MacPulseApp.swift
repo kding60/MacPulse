@@ -41,10 +41,14 @@ final class AppState {
     var memory: MemorySnapshot = .empty
     var network: NetworkSnapshot = .empty
     var battery: BatterySnapshot = .empty
+    /// False once a reading finds no battery, as on a desktop Mac.
+    var hasBattery = true
     var storage: StorageSnapshot = .empty
     var bluetoothDevices: [BluetoothDeviceItem] = []
     var topCPUConsumers: [ProcessConsumer] = []
     var topMemoryConsumers: [ProcessConsumer] = []
+    /// Lists every running process on the CPU and Memory pages instead of the top five apps.
+    var showsAllProcesses = false
 
     // Actions & async states
     var isTestingSpeed = false
@@ -59,6 +63,8 @@ final class AppState {
 
     // Battery Charge Limiter
     var helperInstalled = false
+    /// Too old to pause or discharge safely. Memory Free Up still works.
+    var helperOutdated = false
     var isInstallingHelper = false
     var helperInstallError: String?
     var smcLastError: String?
@@ -74,13 +80,30 @@ final class AppState {
     /// Limits offered by macOS's own charge limit; empty when this Mac needs the SMC helper instead.
     var nativeChargeLimits: [Int] = []
     var usesNativeLimit: Bool { !nativeChargeLimits.isEmpty }
-    var canControlCharging: Bool { usesNativeLimit || helperInstalled }
+    var needsHelperUpdate: Bool { helperOutdated && !usesNativeLimit }
+
+    /// What the battery is doing, including anything MacPulse is making it do.
+    var batteryStatusText: String {
+        if limiterEnabled && needsHelperUpdate { return "Update the helper to limit" }
+        if dischargeRequested { return "Discharging to \(chargeLimitPercent)%" }
+        if topUpRequested { return "Topping up to 100%" }
+        if limiterDeferredForExternalDisplay && limiterEnabled { return "Power kept on for your display" }
+        if canControlCharging && limiterEnabled && battery.isPluggedIn && !battery.isCharging
+            && battery.percentage >= chargeLimitPercent {
+            return usesNativeLimit && battery.percentage > chargeLimitPercent
+                ? "Easing down to \(chargeLimitPercent)%" : "Held at your \(chargeLimitPercent)% limit"
+        }
+        return battery.statusLabel
+    }
+
+    var canControlCharging: Bool { usesNativeLimit || (helperInstalled && !helperOutdated) }
     /// Set once at first detection. Use only on nativeLimitQueue.
     @ObservationIgnored private var nativeLimit: NativeLimitManager?
     @ObservationIgnored private let nativeLimitQueue = DispatchQueue(label: "com.macpulse.native-limit", qos: .userInitiated)
     /// Bumped on every user action so the result of an earlier request can't undo it on screen.
     @ObservationIgnored private var nativeRequestGeneration = 0
     @ObservationIgnored private var holdACAboveLimit = true
+    @ObservationIgnored private var isAsleep = false
 
     // Preferences
     var useFahrenheit: Bool {
@@ -96,6 +119,9 @@ final class AppState {
     @ObservationIgnored private let batteryService = BatteryService()
     @ObservationIgnored private let storageService = StorageCleanerService()
     @ObservationIgnored private let telemetryQueue = DispatchQueue(label: "com.macpulse.telemetry", qos: .utility)
+    /// Every helper command runs here, in order. Nothing on it may wait for the main thread, which waits for it
+    /// before sleep and on quit.
+    @ObservationIgnored private let smcQueue = DispatchQueue(label: "com.macpulse.smc", qos: .userInitiated)
     /// Disk scans take seconds, so they must not hold up charging commands on telemetryQueue, or each other.
     @ObservationIgnored private let storageQueue = DispatchQueue(label: "com.macpulse.storage", qos: .utility, attributes: .concurrent)
 
@@ -140,6 +166,7 @@ final class AppState {
         withAnimation(.easeOut(duration: 0.16)) {
             activeRoute = route
         }
+        showsAllProcesses = false
         switch route {
         case .cpu, .memory, .network, .battery, .overview:
             refreshFastTelemetry(forceImmediate: true)
@@ -231,6 +258,12 @@ final class AppState {
         popoverTimer?.invalidate()
         popoverTimer = nil
         activeRoute = .overview
+        showsAllProcesses = false
+    }
+
+    func toggleAllProcesses() {
+        showsAllProcesses.toggle()
+        refreshFastTelemetry(forceImmediate: true)
     }
 
     private func refreshFastTelemetry(forceImmediate: Bool) {
@@ -244,6 +277,7 @@ final class AppState {
 
         let telemetryRef = telemetry
         let batService = batteryService
+        let showsAll = showsAllProcesses
 
         telemetryQueue.async { [weak self] in
             let needCPU = (route == .overview || route == .cpu)
@@ -252,13 +286,13 @@ final class AppState {
             let needBat = (route == .overview || route == .battery)
             let needBT = (route == .overview)
 
-            let cpuSnap = needCPU ? telemetryRef.collectCPU() : nil
+            let cpuSnap = needCPU ? telemetryRef.collectCPU(includeDetails: route == .cpu) : nil
             let memSnap = needMem ? telemetryRef.collectMemory() : nil
-            let netSnap = needNet ? telemetryRef.collectNetwork(includeRSSI: route == .network) : nil
+            let netSnap = needNet ? telemetryRef.collectNetwork(includeDetails: route == .network) : nil
             let batSnap = needBat ? batService.readBattery() : nil
             let bt = needBT ? telemetryRef.collectBluetoothDevices(forceRefresh: forceImmediate) : nil
-            let topCPU = (route == .cpu) ? telemetryRef.collectTopConsumers(sortByCPU: true) : nil
-            let topMem = (route == .memory) ? telemetryRef.collectTopConsumers(sortByCPU: false) : nil
+            let topCPU = (route == .cpu) ? telemetryRef.collectTopConsumers(sortByCPU: true, includeAll: showsAll) : nil
+            let topMem = (route == .memory) ? telemetryRef.collectTopConsumers(sortByCPU: false, includeAll: showsAll) : nil
 
             Task { @MainActor [weak self] in
                 guard let self else { return }
@@ -268,11 +302,17 @@ final class AppState {
                 if let cpuSnap, self.cpu != cpuSnap { self.cpu = cpuSnap }
                 if let memSnap, self.memory != memSnap { self.memory = memSnap }
                 if let netSnap, self.network != netSnap { self.network = netSnap }
+                if let batSnap, self.hasBattery != (batSnap != .empty) { self.hasBattery = batSnap != .empty }
                 if let batSnap, self.battery != batSnap {
                     self.battery = batSnap
                     self.evaluateChargeGovernor(forceApply: false)
                 }
                 if let bt, self.bluetoothDevices != bt { self.bluetoothDevices = bt }
+                if showsAll != self.showsAllProcesses {
+                    // Toggled while this was being read
+                    self.refreshFastTelemetry(forceImmediate: true)
+                    return
+                }
                 if let topCPU, self.topCPUConsumers != topCPU { self.topCPUConsumers = topCPU }
                 if let topMem, self.topMemoryConsumers != topMem { self.topMemoryConsumers = topMem }
             }
@@ -337,9 +377,14 @@ final class AppState {
 
     private func registerSystemNotifications() {
         let ws = NSWorkspace.shared.notificationCenter
+        ws.addObserver(forName: NSWorkspace.willSleepNotification, object: nil, queue: .main) { [weak self] _ in
+            // Must finish before returning: macOS sleeps once observers are done.
+            MainActor.assumeIsolated { self?.reconnectAdapterForSleep() }
+        }
         ws.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
             Task { @MainActor in
                 guard let self else { return }
+                self.isAsleep = false
                 if !self.dischargeRequested {
                     self.holdACAboveLimit = true
                 }
@@ -356,6 +401,39 @@ final class AppState {
                 self?.restoreChargingOnQuitIfNeeded()
             }
         }
+    }
+
+    /// Nothing can stop a drain at the safety floor during sleep, so stay on AC and pick up again on wake.
+    /// Until then the governor keeps running in dark wakes, but never cuts the adapter off.
+    private func reconnectAdapterForSleep() {
+        isAsleep = true
+        guard !usesNativeLimit, helperInstalled, !helperOutdated, lastAppliedSMCAction != .enableCharging else { return }
+        let svc = batteryService
+        guard lastAppliedSMCAction != nil else {
+            // The last command failed, so an earlier one may still have the adapter cut off
+            waitForSMCQueue { svc.restoreAdapter() }
+            return
+        }
+        let limitPercent = chargeLimitPercent
+        waitForSMCQueue {
+            if !svc.applySMCAction(.pauseCharging, limitPercent: limitPercent, allowAdapterCutoff: false).ok {
+                svc.restoreAdapter()
+            }
+        }
+        lastAppliedSMCAction = .pauseCharging
+        lastAppliedAllowAdapterCutoff = false
+        lastAppliedLimitPercent = limitPercent
+    }
+
+    /// Runs `work` after everything already queued and waits for it. Not `sync`: that would run it on the main
+    /// thread, where waiting for a helper can deliver a sleep or quit notification that ends up back here.
+    private func waitForSMCQueue(_ work: @escaping @Sendable () -> Void) {
+        let done = DispatchSemaphore(value: 0)
+        smcQueue.async {
+            work()
+            done.signal()
+        }
+        done.wait()
     }
 
     private static func hasExternalDisplay() -> Bool {
@@ -377,7 +455,8 @@ final class AppState {
         }
         guard helperInstalled else { return }
         if lastAppliedSMCAction != .enableCharging {
-            _ = batteryService.applySMCAction(.enableCharging)
+            let svc = batteryService
+            waitForSMCQueue { svc.applySMCAction(.enableCharging) }
             lastAppliedSMCAction = .enableCharging
         }
     }
@@ -386,8 +465,9 @@ final class AppState {
         let svc = batteryService
         let alreadyNative = usesNativeLimit
         let pausedBySMC = lastAppliedSMCAction == .pauseCharging
-        telemetryQueue.async { [weak self] in
+        smcQueue.async { [weak self] in
             let ok = svc.isHelperInstalled()
+            let outdated = ok && !svc.isHelperCurrent()
             let native = alreadyNative ? nil : NativeChargeLimiter()
             if native != nil && ok {
                 // Undo what the SMC helper did, so only macOS controls charging from here on.
@@ -401,6 +481,7 @@ final class AppState {
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 self.helperInstalled = ok
+                self.helperOutdated = outdated
                 if let native, self.nativeLimit == nil {
                     self.dischargeRequested = false
                     self.nativeChargeLimits = native.availableLimits
@@ -426,6 +507,7 @@ final class AppState {
             let snap = svc.readBattery()
             Task { @MainActor [weak self] in
                 guard let self else { return }
+                if self.hasBattery != (snap != .empty) { self.hasBattery = snap != .empty }
                 if self.battery != snap { self.battery = snap }
                 self.evaluateChargeGovernor(forceApply: forceApply)
             }
@@ -468,7 +550,8 @@ final class AppState {
         }
         let decision = ChargeGovernorPolicy.decideAction(
             percentage: battery.percentage,
-            isPluggedIn: battery.isPluggedIn,
+            // Cutting the adapter off reads as unplugged; that must not end the discharge it belongs to
+            isPluggedIn: battery.isPluggedIn || lastAppliedSMCAction == .forceDischarge,
             limiterEnabled: limiterEnabled,
             limitPercent: chargeLimitPercent,
             dischargeRequested: dischargeRequested,
@@ -486,18 +569,21 @@ final class AppState {
             }
         }
 
-        guard decision.action != .none else { return }
+        // An outdated helper may only undo what it did before.
+        var action = helperOutdated ? .enableCharging : decision.action
+        if isAsleep && action == .forceDischarge { action = .pauseCharging }
+        guard action != .none else { return }
         let hasExternalDisplay = Self.hasExternalDisplay()
         // Above the limit, only pause in ways that keep AC connected; draining needs an explicit Discharge.
         let holdingAboveLimit = holdACAboveLimit && battery.percentage > chargeLimitPercent
-        let allowAdapterCutoff = !hasExternalDisplay && !holdingAboveLimit
+        let allowAdapterCutoff = !hasExternalDisplay && !holdingAboveLimit && !isAsleep
         let limitPercent = chargeLimitPercent
-        let pauseConfigChanged = decision.action == .pauseCharging &&
+        let pauseConfigChanged = action == .pauseCharging &&
             (allowAdapterCutoff != lastAppliedAllowAdapterCutoff || limitPercent != lastAppliedLimitPercent)
-        if !forceApply && decision.action == lastAppliedSMCAction && !pauseConfigChanged { return }
+        if !forceApply && action == lastAppliedSMCAction && !pauseConfigChanged { return }
 
-        lastAppliedSMCAction = decision.action
-        if decision.action == .pauseCharging {
+        lastAppliedSMCAction = action
+        if action == .pauseCharging {
             lastAppliedAllowAdapterCutoff = allowAdapterCutoff
             lastAppliedLimitPercent = limitPercent
         } else {
@@ -505,8 +591,7 @@ final class AppState {
         }
 
         let svc = batteryService
-        let action = decision.action
-        telemetryQueue.async { [weak self] in
+        smcQueue.async { [weak self, action] in
             let res = svc.applySMCAction(
                 action,
                 limitPercent: limitPercent,
@@ -611,11 +696,8 @@ final class AppState {
     }
 
     func quitProcess(_ proc: ProcessConsumer) {
-        if let app = NSRunningApplication(processIdentifier: proc.id) {
-            app.terminate()
-        } else {
-            kill(proc.id, SIGTERM)
-        }
+        guard proc.canQuit else { return }
+        NSRunningApplication(processIdentifier: proc.id)?.terminate()
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak self] in
             self?.refreshFastTelemetry(forceImmediate: true)
         }
@@ -811,19 +893,7 @@ struct PopoverRootView: View {
             )
         )
         .background(
-            ZStack {
-                LinearGradient(
-                    colors: [PulseTheme.bgTop, PulseTheme.bgMid, PulseTheme.bgBottom],
-                    startPoint: .topLeading,
-                    endPoint: .bottomTrailing
-                )
-                RadialGradient(
-                    colors: [PulseTheme.purple.opacity(0.14), Color.clear],
-                    center: .topTrailing,
-                    startRadius: 10,
-                    endRadius: 240
-                )
-            }
+            LinearGradient(colors: [PulseTheme.bgTop, PulseTheme.bgBottom], startPoint: .top, endPoint: .bottom)
         )
         .preferredColorScheme(.dark)
         .onAppear { state.popoverOpened() }
@@ -850,7 +920,7 @@ struct MacPulseApp: App {
     private var menuBarLabel: some View {
         switch state.menuBarStyle {
         case .iconOnly:
-            Image(systemName: state.dischargeRequested ? "bolt.slash.circle.fill" : "waveform.path.ecg")
+            Image(nsImage: state.dischargeRequested ? MenuBarIcon.filled : MenuBarIcon.outline)
         case .minimalDot:
             Image(systemName: "circle.fill")
                 .font(.system(size: 7))

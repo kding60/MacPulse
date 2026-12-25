@@ -22,6 +22,19 @@ struct BatterySnapshot: Equatable, Sendable {
     let temperatureCelsius: Double?
     let watts: Double
     let timeRemainingMinutes: Int?
+    var adapterWatts: Int?
+    var voltage: Double?
+    var capacityMAh: Int?
+    var designCapacityMAh: Int?
+
+    /// Lithium cells age quickly above this.
+    static let hotCelsius = 45.0
+
+    var timeRemainingText: String? {
+        guard let minutes = timeRemainingMinutes, isCharging || !isPluggedIn else { return nil }
+        let time = Formatters.uptime(TimeInterval(minutes * 60))
+        return isCharging ? "\(time) to full" : "\(time) left"
+    }
 
     static let empty = BatterySnapshot(
         percentage: 0, isCharging: false, isPluggedIn: false, isFullyCharged: false,
@@ -30,10 +43,10 @@ struct BatterySnapshot: Equatable, Sendable {
     )
 
     var statusLabel: String {
-        if isFullyCharged && isPluggedIn { return "Fully Charged" }
+        if isFullyCharged && isPluggedIn { return "Fully charged" }
         if isCharging { return "Charging" }
-        if isPluggedIn { return "On Power Adapter" }
-        return "On Battery"
+        if isPluggedIn { return "On power adapter" }
+        return "On battery"
     }
 }
 
@@ -112,6 +125,8 @@ struct SMCApplyResult: Equatable, Sendable {
 final class BatteryService: @unchecked Sendable {
     static let helperPath = "/usr/local/bin/macpulse-smc"
     static let adapterCutoffRequiredExitCode: Int32 = 10
+    /// Older helpers ignore newer safety flags. Keep in step with helperVersion in MacPulseSMC.
+    static let requiredHelperVersion = 2
 
     /// macOS's own Maximum Capacity figure, refreshed hourly. Only touched by readBattery(), on the telemetry queue.
     private var cachedMaximumCapacity: (percent: Int?, readAt: Date)?
@@ -123,7 +138,8 @@ final class BatteryService: @unchecked Sendable {
 
         var propsRef: Unmanaged<CFMutableDictionary>?
         guard IORegistryEntryCreateCFProperties(service, &propsRef, kCFAllocatorDefault, 0) == kIOReturnSuccess,
-              let dict = propsRef?.takeRetainedValue() as? [String: Any] else {
+              let dict = propsRef?.takeRetainedValue() as? [String: Any],
+              dict["BatteryInstalled"] as? Bool != false else {
             return .empty
         }
 
@@ -172,7 +188,11 @@ final class BatteryService: @unchecked Sendable {
             healthPercent: health,
             temperatureCelsius: tempC,
             watts: watts,
-            timeRemainingMinutes: timeRem
+            timeRemainingMinutes: timeRem,
+            adapterWatts: externalConnected ? (dict["AdapterDetails"] as? [String: Any])?["Watts"] as? Int : nil,
+            voltage: voltageMV > 0 ? Double(voltageMV) / 1000 : nil,
+            capacityMAh: dict["NominalChargeCapacity"] as? Int,
+            designCapacityMAh: dict["DesignCapacity"] as? Int
         )
     }
 
@@ -220,11 +240,25 @@ final class BatteryService: @unchecked Sendable {
         return res.exitCode == 0
     }
 
+    func isHelperCurrent() -> Bool {
+        let res = runHelper(args: ["version"])
+        return Self.isCurrentVersion(exitCode: res.exitCode, output: res.output)
+    }
+
+    /// Helpers from before versioning reject the command.
+    static func isCurrentVersion(exitCode: Int32, output: String) -> Bool {
+        guard exitCode == 0, let version = Int(output.trimmingCharacters(in: .whitespacesAndNewlines)) else { return false }
+        return version >= requiredHelperVersion
+    }
+
     static func helperArguments(
         for action: SMCAction,
         limitPercent: Int = 80,
-        allowAdapterCutoff: Bool = true
+        allowAdapterCutoff: Bool = true,
+        ownerPID: pid_t? = nil
     ) -> [String]? {
+        // The helper undoes a pause or discharge if this process goes away without doing so.
+        let owner = ownerPID.map { ["--owner", "\($0)"] } ?? []
         switch action {
         case .none:
             return nil
@@ -235,9 +269,9 @@ final class BatteryService: @unchecked Sendable {
             if !allowAdapterCutoff {
                 cmdArgs.append("--no-adapter-cutoff")
             }
-            return cmdArgs
+            return cmdArgs + owner
         case .forceDischarge:
-            return ["discharge-on"]
+            return ["discharge-on"] + owner
         }
     }
 
@@ -250,7 +284,8 @@ final class BatteryService: @unchecked Sendable {
         guard let args = Self.helperArguments(
             for: action,
             limitPercent: limitPercent,
-            allowAdapterCutoff: allowAdapterCutoff
+            allowAdapterCutoff: allowAdapterCutoff,
+            ownerPID: getpid()
         ) else {
             return SMCApplyResult(ok: true, error: nil, deferredForExternalDisplay: false)
         }
