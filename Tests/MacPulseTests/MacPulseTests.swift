@@ -826,7 +826,7 @@ final class MacPulseTests: XCTestCase {
             try png.write(to: outDir.appendingPathComponent("\(name).png"))
         }
 
-        // The README shows these side by side, so give them all the height of the tallest.
+        // The README shows these side by side, two to a row, so match the heights within each row.
         // Network details stay folded, as they list addresses.
         UserDefaults.standard.set(true, forKey: "showDetails.battery")
         defer { UserDefaults.standard.removeObject(forKey: "showDetails.battery") }
@@ -836,10 +836,12 @@ final class MacPulseTests: XCTestCase {
             ("cpu", AnyView(CPUDetailView(state: state))),
             ("network", AnyView(NetworkDetailView(state: state)))
         ]
-        let tallest = readme.map {
-            NSHostingView(rootView: $0.view.padding(14).frame(width: PulseTheme.popoverWidth)).fittingSize.height
-        }.max() ?? 0
-        for shot in readme { try render(shot.view, name: shot.name, minHeight: tallest.rounded(.up)) }
+        for row in [readme[0...1], readme[2...3]] {
+            let tallest = row.map {
+                NSHostingView(rootView: $0.view.padding(14).frame(width: PulseTheme.popoverWidth)).fittingSize.height
+            }.max() ?? 0
+            for shot in row { try render(shot.view, name: shot.name, minHeight: tallest.rounded(.up)) }
+        }
         guard ProcessInfo.processInfo.environment["MACPULSE_SCREENSHOT_DIR"] != nil else { return }
 
         // Other pages and states, for checking the design
