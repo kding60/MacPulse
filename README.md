@@ -31,6 +31,7 @@
   - **Memory**: macOS memory pressure, App / Wired / Compressed breakdown, **Free up** (`purge`), and top apps or every process. Details: cached files and swap.
   - **Network**: Wi-Fi security rating (`WPA3` / `WPA2`), live Download/Upload charts, and built-in speed test (`networkQuality`). Details: channel, link speed, signal, local IP, router and DNS.
   - **Monitor Brightness**: a slider for each external monitor, sent over the video cable (DDC), that keeps dimming below the monitor's own minimum. Appears when a monitor is connected, and can be folded away.
+  - **Volume & Brightness Percentage**: puts the number on the bar macOS 26 shows when you change either one. Can be turned off in Settings.
   - **Connected Devices**: Paired & connected Bluetooth peripherals with live battery percentages.
 - **Minimal Battery Impact**: Event-driven `IOPSNotificationCreateRunLoopSource` (zero idle background timer wakeups), popover-gated telemetry polling, `@Observable` fine-grained view updates, and cached icons/telemetry.
 

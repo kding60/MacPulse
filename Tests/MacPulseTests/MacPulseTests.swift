@@ -834,6 +834,88 @@ final class MacPulseTests: XCTestCase {
         XCTAssertEqual(Formatters.uptime(4 * 86400 + 3600), "4d 1h")
     }
 
+    // MARK: - Percentage on the volume and brightness bar
+
+    func testBarShowsWhatJustChanged() {
+        var tracker = LevelTracker()
+        tracker.changed(.volume, at: 10)
+        XCTAssertEqual(tracker.kind(at: 10.05, volume: 0.5, brightness: 0.5), .volume)
+        XCTAssertEqual(tracker.kind(at: 11.5, volume: 0.5, brightness: 0.5), .volume, "for as long as the bar shows")
+        tracker.changed(.brightness, at: 11.6)
+        XCTAssertEqual(tracker.kind(at: 11.6, volume: 0.5, brightness: 0.5), .brightness, "the same bar is reused")
+        tracker.barHidden()
+        XCTAssertNil(tracker.kind(at: 20, volume: 0.5, brightness: 0.5), "an old change says nothing about a new bar")
+        XCTAssertNil(tracker.kind(at: 21, volume: 0.5, brightness: 0.5))
+        tracker.changed(.volume, at: 21.1)
+        XCTAssertEqual(tracker.kind(at: 21.1, volume: 0.5, brightness: 0.5), .volume, "a change may be reported late")
+    }
+
+    func testBarWithoutAChangeIsForWhatIsAtItsLimit() {
+        func kind(volume: Double?, brightness: Double?) -> LevelKind? {
+            var tracker = LevelTracker()
+            XCTAssertNil(tracker.kind(at: 10, volume: volume, brightness: brightness), "too early to tell")
+            return tracker.kind(at: 10.2, volume: volume, brightness: brightness)
+        }
+        XCTAssertEqual(kind(volume: 1, brightness: 0.5), .volume)
+        XCTAssertEqual(kind(volume: 0, brightness: nil), .volume)
+        XCTAssertEqual(kind(volume: 0.5, brightness: 1), .brightness)
+        XCTAssertNotNil(kind(volume: 1, brightness: 1), "100% either way")
+        XCTAssertNil(kind(volume: 0, brightness: 1), "could be either")
+        XCTAssertNil(kind(volume: nil, brightness: 1), "could be a monitor whose volume can't be changed")
+        XCTAssertNil(kind(volume: 0.5, brightness: 0.5))
+    }
+
+    func testKeyboardLightBarGetsNoPercentage() {
+        var tracker = LevelTracker()
+        tracker.keyboardLightChanged(at: 10)
+        XCTAssertNil(tracker.kind(at: 10, volume: 0, brightness: 0.5))
+        XCTAssertNil(tracker.kind(at: 10.5, volume: 0, brightness: 0.5), "not taken for a muted speaker")
+        tracker.barHidden()
+
+        tracker.changed(.volume, at: 20)
+        tracker.keyboardLightChanged(at: 20.1)
+        XCTAssertEqual(tracker.kind(at: 20.1, volume: 0.5, brightness: 0.5), .volume, "the light coming on by itself")
+        tracker.keyboardLightChanged(at: 21)
+        XCTAssertNil(tracker.kind(at: 21, volume: 0.5, brightness: 0.5), "the bar moved on to the light")
+    }
+
+    func testPercentageFadesWithTheBar() {
+        var tracker = LevelTracker()
+        XCTAssertEqual(tracker.opacity(at: 10, lastKeyPress: nil), 0, "no bar")
+        tracker.changed(.volume, at: 10)
+        _ = tracker.kind(at: 10.1, volume: 0.5, brightness: 0.5)
+        XCTAssertEqual(tracker.opacity(at: 10.2, lastKeyPress: nil), 0.5, accuracy: 0.01, "fading in")
+        XCTAssertEqual(tracker.opacity(at: 11, lastKeyPress: nil), 1)
+        XCTAssertEqual(tracker.opacity(at: 11.5, lastKeyPress: nil), 0, "gone, though the bar's window is still there")
+        XCTAssertEqual(tracker.opacity(at: 11.5, lastKeyPress: 11), 1, "pressed again at the limit")
+        tracker.changed(.volume, at: 11.5)
+        XCTAssertEqual(tracker.opacity(at: 11.5, lastKeyPress: nil), 1, "changed again")
+    }
+
+    func testFindsOnlyTheBarOfControlCenter() throws {
+        func window(pid: pid_t = 7, layer: Int = 2005, size: CGSize = CGSize(width: 352, height: 149)) -> LevelBarWindow? {
+            LevelBarWindow([
+                kCGWindowOwnerPID as String: NSNumber(value: pid), kCGWindowNumber as String: NSNumber(value: 42),
+                kCGWindowLayer as String: NSNumber(value: layer),
+                kCGWindowBounds as String: CGRect(origin: CGPoint(x: 1381, y: 0), size: size).dictionaryRepresentation
+            ], controlCenter: 7)
+        }
+        let bar = try XCTUnwrap(window())
+        XCTAssertEqual(bar.number, 42)
+        XCTAssertEqual(bar.textEnd(mainScreenHeight: 1117), CGPoint(x: 1690, y: 1051))
+        XCTAssertNotNil(window(size: CGSize(width: 346, height: 147)), "fading away")
+        XCTAssertNil(window(pid: 8))
+        XCTAssertNil(window(layer: 25), "a menu bar item")
+        XCTAssertNil(window(size: CGSize(width: 352, height: 520)), "an unknown layout")
+    }
+
+    func testLevelText() {
+        XCTAssertEqual(LevelText.percentage(0), "0%")
+        XCTAssertEqual(LevelText.percentage(0.0625), "6%")
+        XCTAssertEqual(LevelText.percentage(0.9999), "100%")
+        XCTAssertEqual(LevelText.percentage(1.2), "100%")
+    }
+
     @MainActor
     func testRenderHeadlessScreenshots() throws {
         guard ProcessInfo.processInfo.environment["MACPULSE_RENDER_SCREENSHOTS"] == "1" else { return }
