@@ -50,6 +50,9 @@ final class AppState {
     /// Lists every running process on the CPU and Memory pages instead of the top five apps.
     var showsAllProcesses = false
 
+    /// Brightness of external monitors.
+    let displays = DisplayController()
+
     // Actions & async states
     var isTestingSpeed = false
     var speedTestResult: SpeedTestResult?
@@ -236,6 +239,7 @@ final class AppState {
         isPopoverOpen = true
         refreshVolumeCapacityInstant()
         refreshFastTelemetry(forceImmediate: true)
+        displays.refresh() // Their own buttons may have been used
         if usesNativeLimit {
             smcLastError = nil
             sendNative(.sync(batteryPercent: battery.percentage))
@@ -905,7 +909,13 @@ struct PopoverRootView: View {
 
 @main
 struct MacPulseApp: App {
-    @State private var state = AppState()
+    @State private var state: AppState
+
+    init() {
+        let state = AppState()
+        state.displays.start()
+        _state = State(initialValue: state)
+    }
 
     var body: some Scene {
         MenuBarExtra {

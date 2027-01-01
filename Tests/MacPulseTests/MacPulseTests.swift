@@ -594,6 +594,183 @@ final class MacPulseTests: XCTestCase {
         XCTAssertTrue(all.filter(\.canQuit).allSatisfy { NSRunningApplication(processIdentifier: $0.id)?.bundleURL?.pathExtension == "app" })
     }
 
+    func testProcessBreakdown() {
+        for (command, expected) in [
+            ("/Applications/cmux.app/Contents/MacOS/cmux", "cmux"),
+            ("/Applications/Google Chrome.app/X/Google Chrome Helper (Renderer)", "Google Chrome Helper (Renderer)"),
+            ("-/bin/zsh", "zsh"), ("-zsh", "zsh"), ("node", "node"), ("(node)", "node"), ("<defunct>", nil),
+            ("npm exec tsc --noEmit -p .", "npm exec tsc"), ("npm exec mcp-remote https://example.com/mcp", "npm exec mcp-remote"),
+            ("next-server (v16.4.6)", "next-server (v16.4.6)")
+        ] as [(String, String?)] {
+            XCTAssertEqual(ProcessPart.name(fromCommand: command), expected)
+        }
+
+        let parts = (1...9).map { ProcessPart(name: "p\($0)", count: 2, cpuPercent: Double($0), memoryBytes: UInt64(100 - $0)) }
+        XCTAssertEqual(ProcessPart.largest(parts, byCPU: true).map(\.name), ["p9", "p8", "p7", "p6", "p5", "Everything else"])
+        XCTAssertEqual(ProcessPart.largest(parts, byCPU: false).first?.name, "p1")
+        XCTAssertEqual(ProcessPart.largest(parts, byCPU: true).reduce(0) { $0 + $1.cpuPercent }, 45)
+        XCTAssertEqual(ProcessPart.largest(parts, byCPU: true).last?.count, 8)
+        XCTAssertTrue(ProcessPart.largest([parts[0]], byCPU: true).isEmpty)
+
+        // Real processes: an app's parts add up to its total
+        for app in SystemTelemetryCollector().collectTopConsumers(sortByCPU: false, includeAll: true) where !app.parts.isEmpty {
+            XCTAssertEqual(app.parts.reduce(0) { $0 + $1.memoryBytes }, app.memoryBytes, app.name)
+            XCTAssertLessThanOrEqual(app.parts.count, 6)
+        }
+    }
+
+    func testMemoryMatchesActivityMonitor() throws {
+        let footprints = SystemTelemetryCollector.parseFootprints("""
+        Processes: 713 total
+        PID    MEM
+        434    1106M
+        390    5504K
+        715    1.5G
+        2      0B
+        3      N/A
+        """)
+        XCTAssertEqual(footprints, [434: 1_159_725_056, 390: 5_636_096, 715: 1_610_612_736, 2: 0])
+
+        // Untouched memory is not counted, memory written to is
+        let before = try XCTUnwrap(SystemTelemetryCollector.memoryFootprint(of: getpid()))
+        let size = 64 * 1_048_576
+        let block = UnsafeMutableRawPointer.allocate(byteCount: size, alignment: 16_384)
+        defer { block.deallocate() }
+        memset(block, 1, size)
+        let after = try XCTUnwrap(SystemTelemetryCollector.memoryFootprint(of: getpid()))
+        XCTAssertGreaterThan(after, before + UInt64(size) * 9 / 10)
+        XCTAssertNil(SystemTelemetryCollector.memoryFootprint(of: 1)) // Root's: these come from `top`
+
+        let memory = SystemTelemetryCollector().collectMemory()
+        let used = memory.totalBytes - memory.availableBytes
+        XCTAssertGreaterThanOrEqual(used, memory.appBytes + memory.wiredBytes + memory.compressedBytes)
+        XCTAssertEqual(memory.usedPercent, Double(used) / Double(memory.totalBytes) * 100, accuracy: 0.01)
+    }
+
+    func testMonitorBrightnessLevels() {
+        for (slider, hardware, picture) in [(1.0, 1.0, 1.0), (0.75, 0.5, 1), (0.5, 0, 1), (0.25, 0, 0.575), (0, 0, 0.15), (-1, 0, 0.15)] {
+            let level = BrightnessLevel(slider: slider, controlsMonitor: true)
+            XCTAssertEqual(try XCTUnwrap(level.hardware), hardware, accuracy: 0.001)
+            XCTAssertEqual(level.picture, picture, accuracy: 0.001)
+        }
+        XCTAssertNil(BrightnessLevel(slider: 0.5, controlsMonitor: false).hardware)
+        XCTAssertEqual(BrightnessLevel(slider: 0.5, controlsMonitor: false).picture, 0.575, accuracy: 0.001)
+
+        func reading(_ current: UInt16) -> DDC.Reading { DDC.Reading(current: current, maximum: 100) }
+        XCTAssertEqual(BrightnessLevel.slider(saved: nil, reading: nil), 1)
+        XCTAssertEqual(BrightnessLevel.slider(saved: .init(slider: 0.3), reading: nil), 0.3)
+        XCTAssertEqual(BrightnessLevel.slider(saved: .init(slider: 0.3), reading: reading(0)), 0.3) // Still dimmed below its minimum
+        XCTAssertEqual(BrightnessLevel.slider(saved: nil, reading: reading(0)), 0.5)
+        XCTAssertEqual(BrightnessLevel.slider(saved: .init(slider: 0.3), reading: reading(60)), 0.8) // Changed with its buttons
+        XCTAssertEqual(BrightnessLevel.slider(saved: .init(slider: 0.77), reading: reading(54)), 0.77)
+        XCTAssertEqual(BrightnessLevel.slider(saved: .init(slider: 0.3, reported: 5), reading: reading(5)), 0.3) // Its lowest is 5
+    }
+
+    func testMonitorMessages() {
+        XCTAssertEqual(DDC.readRequest(includesHostInChecksum: true), [0x82, 0x01, 0x10, 0xAC])
+        XCTAssertEqual(DDC.writeRequest(50), [0x84, 0x03, 0x10, 0x00, 0x32, 0x9A])
+
+        var reply: [UInt8] = [0x6E, 0x88, 0x02, 0x00, 0x10, 0x00, 0x00, 0x64, 0x00, 0x32]
+        reply.append(reply.reduce(0x50, ^))
+        XCTAssertEqual(DDC.parse(reply: reply), DDC.Reading(current: 50, maximum: 100))
+        for index in reply.indices {
+            var damaged = reply
+            damaged[index] ^= 0x04
+            XCTAssertNil(DDC.parse(reply: damaged))
+        }
+        reply[1] = 0x51 // As some LG monitors do
+        XCTAssertEqual(DDC.parse(reply: reply)?.current, 50)
+        XCTAssertNil(DDC.parse(reply: Array(repeating: 0, count: 11)))
+    }
+
+    func testMonitorsMatchTheirOwnConnection() {
+        let display = { (unit: Int) in "IOService:/AppleARMPE/arm-io/AppleT600xIO/dispext\(unit)@88000000/AppleCLCD2" }
+        let service = { (unit: Int) in "IOService:/AppleARMPE/arm-io/dcpext\(unit)@89C00000/iop/dispext\(unit):dcpav-service-epic:0/DCPAVServiceProxy" }
+        XCTAssertEqual(MonitorChannel.match(displays: [7: display(1), 3: display(0)], services: [service(0), service(1)]), [7: 1, 3: 0])
+        XCTAssertEqual(MonitorChannel.match(displays: [3: display(0), 7: display(1)], services: [service(1)]), [7: 0])
+        XCTAssertEqual(MonitorChannel.match(displays: [3: "new/names"], services: [service(0)]), [3: 0])
+        XCTAssertEqual(MonitorChannel.match(displays: [3: "new/names", 7: "new/names"], services: [service(0)]), [:])
+        XCTAssertEqual(MonitorChannel.match(displays: [3: display(0)], services: []), [:])
+    }
+
+    @MainActor
+    func testMonitorBrightnessFollowsTheSlider() async throws {
+        let mac = FakeMac()
+        defer { mac.defaults.removePersistentDomain(forName: mac.suite) }
+        let monitor = FakeMonitor(current: 80)
+        mac.monitor = monitor
+        var controller = try await mac.startedController()
+        XCTAssertEqual(controller.displays.first?.level, 0.9)
+        XCTAssertTrue(monitor.written.isEmpty) // Connecting changes nothing
+
+        // A fast drag skips values but ends on the last one
+        for step in stride(from: 0.9, through: 0.2, by: -0.01) { controller.setLevel(step, for: 1) }
+        controller.setLevel(0.2, for: 1)
+        try await mac.wait { monitor.current == 0 }
+        XCTAssertLessThan(monitor.written.count, 10)
+        XCTAssertEqual(mac.picture, 0.49, accuracy: 0.001)
+
+        // Reading while a value is under way doesn't undo it
+        controller.setLevel(0.8, for: 1)
+        controller.setLevel(0.3, for: 1)
+        await controller.readDisplays()
+        XCTAssertEqual(controller.displays.first?.level, 0.3)
+        try await mac.settle()
+
+        // Changed with the monitor's own buttons
+        monitor.current = 60
+        await controller.readDisplays()
+        XCTAssertEqual(controller.displays.first?.level, 0.8)
+        XCTAssertEqual(mac.picture, 1)
+
+        // Its lowest is 5, which isn't mistaken for its buttons, even after a restart
+        monitor.lowest = 5
+        controller.setLevel(0.2, for: 1)
+        try await mac.wait { monitor.current == 5 }
+        try await mac.settle()
+        controller = try await mac.startedController()
+        XCTAssertEqual(controller.displays.first?.level, 0.2)
+        XCTAssertEqual(mac.picture, 0.49, accuracy: 0.001)
+    }
+
+    @MainActor
+    func testMonitorBrightnessSurvivesLostConnections() async throws {
+        let mac = FakeMac()
+        defer { mac.defaults.removePersistentDomain(forName: mac.suite) }
+        let old = FakeMonitor(current: 80)
+        mac.monitor = old
+        let controller = try await mac.startedController()
+
+        // Replaced while asleep: the new one is found on the first failure
+        old.isBroken = true
+        let new = FakeMonitor(current: 80)
+        mac.monitor = new
+        controller.setLevel(0.7, for: 1)
+        try await mac.wait { new.current == 40 }
+        XCTAssertEqual(controller.displays.first?.controlsMonitor, true)
+        XCTAssertEqual(mac.picture, 1)
+        try await mac.settle()
+
+        // Takes no commands: the whole slider darkens the picture
+        new.isBroken = true
+        controller.setLevel(0.6, for: 1)
+        try await mac.wait { controller.displays.first?.controlsMonitor == false }
+        XCTAssertEqual(mac.picture, 0.66, accuracy: 0.001)
+        controller.setLevel(0.2, for: 1)
+
+        // Answers again: it is back in control, and nothing old is sent to it
+        new.isBroken = false
+        let written = new.written.count
+        await controller.readDisplays()
+        XCTAssertEqual(controller.displays.first?.controlsMonitor, true)
+        try await mac.settle()
+        XCTAssertEqual(new.written.count, written)
+
+        mac.monitor = nil
+        await controller.readDisplays()
+        XCTAssertTrue(controller.displays.isEmpty)
+    }
+
     func testUptimeCountsSleep() {
         XCTAssertGreaterThanOrEqual(SystemTelemetryCollector.uptime(), ProcessInfo.processInfo.systemUptime - 5)
     }
@@ -859,6 +1036,16 @@ final class MacPulseTests: XCTestCase {
         try render(CPUDetailView(state: state), name: "cpu-details")
         try render(NetworkDetailView(state: state), name: "network-details")
         try render(StorageDetailView(state: state), name: "storage-details")
+        state.topCPUConsumers[1].parts = [
+            ProcessPart(name: "node", count: 12, cpuPercent: 3.1, memoryBytes: 900_000_000),
+            ProcessPart(name: "npm exec tsc", count: 1, cpuPercent: 1.4, memoryBytes: 300_000_000),
+            ProcessPart(name: "zsh", count: 14, cpuPercent: 0.7, memoryBytes: 90_000_000)
+        ]
+        state.topCPUConsumers[0].parts = state.topCPUConsumers[1].parts
+        try render(ProcessListView(
+            title: "Using the most CPU", state: state, processes: state.topCPUConsumers,
+            metric: { cpu, _ in (String(format: "%.1f%%", cpu), false) }, expanded: 2
+        ), name: "breakdown")
 
         state.memory = MemorySnapshot(
             totalBytes: 16 * 1_073_741_824,
@@ -879,9 +1066,88 @@ final class MacPulseTests: XCTestCase {
             trashAccessDenied: false, ssdHealthPercent: nil, ssdTempCelsius: nil, categories: [], hasBreakdown: false
         )
         try render(OverviewView(state: state), name: "overview-critical")
+        state.displays.displays = [
+            ExternalDisplay(id: 1, key: "1", name: "Studio Monitor", level: 0.72, controlsMonitor: true),
+            ExternalDisplay(id: 2, key: "2", name: "A monitor with a very long name that does not fit on one row", level: 0, controlsMonitor: false),
+            ExternalDisplay(id: 3, key: "3", name: "Dimmed Monitor", level: 0.32, controlsMonitor: true)
+        ]
+        try render(OverviewView(state: state), name: "overview-monitors")
+        UserDefaults.standard.set(false, forKey: "showBrightness")
+        defer { UserDefaults.standard.removeObject(forKey: "showBrightness") }
+        try render(OverviewView(state: state), name: "overview-monitors-folded")
+        state.displays.displays.removeLast(2)
+        try render(OverviewView(state: state), name: "overview-monitor-folded")
+        state.displays.displays = []
         state.battery = .empty
         state.hasBattery = false
         try render(OverviewView(state: state), name: "overview-desktop")
         try render(MemoryDetailView(state: state), name: "memory-all")
     }
+}
+
+/// A monitor that remembers what it is sent.
+private final class FakeMonitor: MonitorLink, @unchecked Sendable {
+    private let lock = NSLock()
+    private var state: (current: UInt16, lowest: UInt16, isBroken: Bool, written: [UInt16])
+
+    init(current: UInt16) { state = (current, 0, false, []) }
+
+    var current: UInt16 { get { lock.withLock { state.current } } set { lock.withLock { state.current = newValue } } }
+    var lowest: UInt16 { get { lock.withLock { state.lowest } } set { lock.withLock { state.lowest = newValue } } }
+    var isBroken: Bool { get { lock.withLock { state.isBroken } } set { lock.withLock { state.isBroken = newValue } } }
+    var written: [UInt16] { lock.withLock { state.written } }
+
+    func readBrightness() -> DDC.Reading? {
+        usleep(2_000)
+        return isBroken ? nil : DDC.Reading(current: current, maximum: 100)
+    }
+
+    func writeBrightness(_ value: UInt16) -> Bool {
+        usleep(2_000)
+        return lock.withLock {
+            guard !state.isBroken else { return false }
+            state.current = max(state.lowest, value)
+            state.written.append(value)
+            return true
+        }
+    }
+}
+
+@MainActor
+private final class FakeMac {
+    let suite = "MacPulseTests.displays.\(UUID().uuidString)"
+    lazy var defaults = UserDefaults(suiteName: suite)!
+    var picture = 1.0
+    private let link = Link()
+
+    private final class Link: @unchecked Sendable {
+        private let lock = NSLock()
+        private var stored: FakeMonitor?
+        var monitor: FakeMonitor? { get { lock.withLock { stored } } set { lock.withLock { stored = newValue } } }
+    }
+
+    var monitor: FakeMonitor? {
+        get { link.monitor }
+        set { link.monitor = newValue }
+    }
+
+    func startedController() async throws -> DisplayController {
+        let controller = DisplayController(system: DisplaySystem(
+            connected: { [link] in link.monitor == nil ? [] : [ConnectedDisplay(id: 1, key: "fake", name: "Fake", location: "")] },
+            links: { [link] _ in link.monitor.map { [1: $0] } ?? [:] },
+            darken: { [weak self] picture, _ in self?.picture = picture }, forget: { _ in },
+            defaults: defaults, settleTime: .milliseconds(20)
+        ))
+        controller.start()
+        try await wait { !controller.displays.isEmpty }
+        return controller
+    }
+
+    func wait(for condition: () -> Bool) async throws {
+        for _ in 0..<300 where !condition() { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertTrue(condition(), "Timed out")
+    }
+
+    /// Long enough for a value to be sent and confirmed.
+    func settle() async throws { try await Task.sleep(for: .milliseconds(200)) }
 }

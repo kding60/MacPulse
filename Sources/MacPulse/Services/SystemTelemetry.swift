@@ -135,6 +135,39 @@ struct BluetoothDeviceItem: Identifiable, Equatable, Sendable {
     let deviceType: String
 }
 
+/// Processes of the same name inside one app, such as every `node` started from a terminal.
+struct ProcessPart: Identifiable, Equatable, Sendable {
+    let name: String
+    var count: Int
+    var cpuPercent: Double
+    var memoryBytes: UInt64
+    var id: String { name }
+
+    /// `ps` gives a path, or whatever title the process chose: "npm exec vite --port 5173" becomes "npm exec vite".
+    static func name(fromCommand command: String) -> String? {
+        if command == "<defunct>" { return nil }
+        let command = command.hasPrefix("-") ? String(command.dropFirst()) : command // Login shells
+        if command.hasPrefix("/") { return URL(fileURLWithPath: command).lastPathComponent }
+        let words = command.split(separator: " ").prefix { !$0.hasPrefix("-") && !$0.contains("/") }
+        let name = words.isEmpty ? command : words.joined(separator: " ")
+        return name.hasPrefix("(") && name.hasSuffix(")") ? String(name.dropFirst().dropLast()) : name // Exiting
+    }
+
+    /// The five largest, with the rest added together so the parts still account for the whole.
+    static func largest(_ parts: [ProcessPart], byCPU: Bool) -> [ProcessPart] {
+        guard parts.count > 1 else { return [] }
+        let sorted = parts.sorted {
+            byCPU && $0.cpuPercent != $1.cpuPercent ? $0.cpuPercent > $1.cpuPercent : $0.memoryBytes > $1.memoryBytes
+        }
+        guard sorted.count > 6 else { return sorted }
+        let rest = sorted.dropFirst(5)
+        return sorted.prefix(5) + [ProcessPart(
+            name: "Everything else", count: rest.reduce(0) { $0 + $1.count },
+            cpuPercent: rest.reduce(0) { $0 + $1.cpuPercent }, memoryBytes: rest.reduce(0) { $0 + $1.memoryBytes }
+        )]
+    }
+}
+
 struct ProcessConsumer: Identifiable, Equatable, Sendable {
     let id: pid_t
     let name: String
@@ -144,6 +177,8 @@ struct ProcessConsumer: Identifiable, Equatable, Sendable {
     let appBundlePath: String?
     let isApp: Bool
     var canQuit = false
+    /// What is running inside it, busiest first. Empty when that is just the app's own process.
+    var parts: [ProcessPart] = []
 
     /// Only real apps. Quitting background services, the Dock, Finder or the login window disrupts the whole session.
     static func isSafeToQuit(policy: NSApplication.ActivationPolicy?, bundlePath: String?) -> Bool {
@@ -250,6 +285,7 @@ final class SystemTelemetryCollector: @unchecked Sendable {
     private var prevCPUTicks: (user: UInt64, system: UInt64, idle: UInt64, nice: UInt64)?
     private var cpuHistory: [CPUSample] = []
     private var prevCoreTicks: [(busy: UInt32, total: UInt32)] = []
+    private var footprintCache: (uptime: TimeInterval, values: [pid_t: UInt64])?
     private lazy var efficiencyCores = Self.readEfficiencyCores()
 
     typealias ByteCounts = (received: UInt64, sent: UInt64)
@@ -425,17 +461,19 @@ final class SystemTelemetryCollector: @unchecked Sendable {
         guard kr == KERN_SUCCESS else { return .empty }
 
         let pageSize = UInt64(sysconf(_SC_PAGESIZE))
-        let free = UInt64(vmStats.free_count) * pageSize
-        let inactive = UInt64(vmStats.inactive_count) * pageSize
-        let speculative = UInt64(vmStats.speculative_count) * pageSize
+        // Speculative pages are file cache, and counted in both
+        let free = UInt64(vmStats.free_count - min(vmStats.speculative_count, vmStats.free_count)) * pageSize
+        let fileCache = UInt64(vmStats.external_page_count) * pageSize
         let wired = UInt64(vmStats.wire_count) * pageSize
         let compressed = UInt64(vmStats.compressor_page_count) * pageSize
         let internalPages = UInt64(vmStats.internal_page_count) * pageSize
         let purgeable = UInt64(vmStats.purgeable_count) * pageSize
 
         let appMem = internalPages > purgeable ? (internalPages - purgeable) : internalPages
-        let used = min(total, appMem + wired + compressed)
-        let available = total > used ? (total - used) : (free + inactive + speculative)
+        // As in Activity Monitor: everything else is in use, including what the hardware reserves,
+        // so this is more than app, wired and compressed memory added together.
+        let available = min(total, free + fileCache)
+        let used = total - available
         let usedPct = total > 0 ? Double(used) / Double(total) * 100.0 : 0
 
         return MemorySnapshot(
@@ -446,7 +484,7 @@ final class SystemTelemetryCollector: @unchecked Sendable {
             compressedBytes: compressed,
             usedPercent: usedPct,
             pressure: Self.memoryPressure(),
-            cachedBytes: UInt64(vmStats.external_page_count) * pageSize + purgeable,
+            cachedBytes: fileCache + purgeable,
             swapUsedBytes: Self.swapUsedBytes()
         )
     }
@@ -743,6 +781,48 @@ final class SystemTelemetryCollector: @unchecked Sendable {
         return nil
     }
 
+    /// What Activity Monitor shows as an app's memory. Unlike the resident size from `ps`, it includes memory that
+    /// has been compressed or swapped out. macOS only allows this for the user's own processes.
+    static func memoryFootprint(of pid: pid_t) -> UInt64? {
+        var info = rusage_info_v4()
+        let result = withUnsafeMutablePointer(to: &info) { pointer in
+            pointer.withMemoryRebound(to: rusage_info_t?.self, capacity: 1) { proc_pid_rusage(pid, RUSAGE_INFO_V4, $0) }
+        }
+        return result == 0 ? info.ri_phys_footprint : nil
+    }
+
+    /// The same for every process, from `top`, which may read them all. Slow, so a reading is kept for a while.
+    private func systemFootprints() -> [pid_t: UInt64] {
+        let now = ProcessInfo.processInfo.systemUptime // Unlike the date, never goes backwards
+        if let cached = footprintCache, now - cached.uptime < 10 { return cached.values }
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/usr/bin/top")
+        proc.arguments = ["-l", "1", "-stats", "pid,mem"]
+        let pipe = Pipe()
+        proc.standardOutput = pipe
+        proc.standardError = FileHandle.nullDevice
+        guard (try? proc.run()) != nil else { return [:] }
+        let data = pipe.fileHandleForReading.readDataToEndOfFile()
+        proc.waitUntilExit()
+        let values = Self.parseFootprints(String(decoding: data, as: UTF8.self))
+        if !values.isEmpty { footprintCache = (now, values) }
+        return values
+    }
+
+    /// Lines such as "434    1106M", below a header.
+    static func parseFootprints(_ output: String) -> [pid_t: UInt64] {
+        let units: [Character: Double] = ["B": 1, "K": 1024, "M": 1_048_576, "G": 1_073_741_824]
+        var result: [pid_t: UInt64] = [:]
+        for line in output.split(separator: "\n") {
+            let columns = line.split(separator: " ")
+            guard columns.count == 2, let pid = pid_t(columns[0]),
+                  let unit = columns[1].last.flatMap({ units[$0] }),
+                  let amount = Double(columns[1].dropLast()), amount >= 0 else { continue }
+            result[pid] = UInt64(amount * unit)
+        }
+        return result
+    }
+
     func collectTopConsumers(sortByCPU: Bool, includeAll: Bool = false) -> [ProcessConsumer] {
         // Group processes by owning macOS Application (via NSRunningApplication, outermost .app bundle, or parent PID).
         let proc = Process()
@@ -775,6 +855,9 @@ final class SystemTelemetryCollector: @unchecked Sendable {
             let comm: String
         }
 
+        // The top five are apps, which can be read directly. Other users' processes only matter in the full list.
+        let systemFootprints = includeAll && !sortByCPU ? systemFootprints() : [:]
+
         var rawList: [RawProc] = []
         var parentOf: [pid_t: pid_t] = [:]
 
@@ -788,12 +871,12 @@ final class SystemTelemetryCollector: @unchecked Sendable {
                   let rssKB = UInt64(parts[3]) else { continue }
             let comm = String(parts[4])
             parentOf[pid] = ppid
-            rawList.append(RawProc(pid: pid, ppid: ppid, cpu: cpu, memBytes: rssKB * 1024, comm: comm))
+            rawList.append(RawProc(pid: pid, ppid: ppid, cpu: cpu, memBytes: Self.memoryFootprint(of: pid) ?? systemFootprints[pid] ?? rssKB * 1024, comm: comm))
         }
 
         func owningGUIApp(for pid: pid_t) -> NSRunningApplication? {
             var cur = pid
-            for _ in 0..<8 {
+            for _ in 0..<16 { // Tools run from a terminal can be nested deeply
                 if let app = appByPID[cur], app.activationPolicy == .regular {
                     return app
                 }
@@ -812,6 +895,7 @@ final class SystemTelemetryCollector: @unchecked Sendable {
             var bundlePath: String?
             var isApp: Bool
             var canQuit: Bool
+            var parts: [String: ProcessPart] = [:]
         }
 
         var grouped: [String: Agg] = [:]
@@ -858,6 +942,13 @@ final class SystemTelemetryCollector: @unchecked Sendable {
                     canQuit: canQuit
                 )
             }
+            if let name = ProcessPart.name(fromCommand: item.comm) {
+                var part = grouped[key]?.parts[name] ?? ProcessPart(name: name, count: 0, cpuPercent: 0, memoryBytes: 0)
+                part.count += 1
+                part.cpuPercent += item.cpu
+                part.memoryBytes += item.memBytes
+                grouped[key]?.parts[name] = part
+            }
         }
 
         // Prefer real GUI / .app applications when available, falling back to all processes
@@ -877,7 +968,8 @@ final class SystemTelemetryCollector: @unchecked Sendable {
                 bundleIdentifier: $0.bundleID,
                 appBundlePath: $0.bundlePath,
                 isApp: $0.isApp,
-                canQuit: $0.canQuit
+                canQuit: $0.canQuit,
+                parts: ProcessPart.largest(Array($0.parts.values), byCPU: sortByCPU)
             )
         }
     }

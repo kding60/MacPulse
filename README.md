@@ -25,11 +25,12 @@
 ## Features
 
 - **Overview**: a one-line verdict on how your Mac is doing, a live CPU trace, and a page with folded-away **Details** for each reading.
-  - **CPU**: Live User/System chart, Apple Silicon die temperature (`IOHIDEventSystemClient`), uptime, the top five apps or every running process, with Quit for apps. Details: load per core, GPU, load average, cooling.
+  - **CPU**: Live User/System chart, Apple Silicon die temperature (`IOHIDEventSystemClient`), uptime, the top five apps or every running process, with Quit for apps. Click an app to see what is running inside it. Details: load per core, GPU, load average, cooling.
   - **Battery & Charge Limiter**: Segmented charge ring, cycle count, health %, temperature, live wattage, 50%–100% charge limit slider, **Discharge**, and **Top Up** (uses the native macOS charge limit on macOS 26.4+, 80–100%, which keeps the adapter and external displays connected; falls back to Apple Silicon SMC keys elsewhere).
   - **Storage & Safe Junk Cleaner**: Category donut breakdown, Trash, and selective cleaning of safe regenerable caches, logs, and opt-in developer caches (Xcode `DerivedData`, Homebrew, npm, pip).
   - **Memory**: macOS memory pressure, App / Wired / Compressed breakdown, **Free up** (`purge`), and top apps or every process. Details: cached files and swap.
   - **Network**: Wi-Fi security rating (`WPA3` / `WPA2`), live Download/Upload charts, and built-in speed test (`networkQuality`). Details: channel, link speed, signal, local IP, router and DNS.
+  - **Monitor Brightness**: a slider for each external monitor, sent over the video cable (DDC), that keeps dimming below the monitor's own minimum. Appears when a monitor is connected, and can be folded away.
   - **Connected Devices**: Paired & connected Bluetooth peripherals with live battery percentages.
 - **Minimal Battery Impact**: Event-driven `IOPSNotificationCreateRunLoopSource` (zero idle background timer wakeups), popover-gated telemetry polling, `@Observable` fine-grained view updates, and cached icons/telemetry.
 

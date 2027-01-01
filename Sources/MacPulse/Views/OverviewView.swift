@@ -4,6 +4,8 @@ import SwiftUI
 struct OverviewView: View {
     let state: AppState
     @State private var footerHover = false
+    @AppStorage("showBrightness") private var showsBrightness = true
+    @State private var brightnessHover = false
 
     private var health: HealthSummary {
         HealthSummary.evaluate(
@@ -27,6 +29,7 @@ struct OverviewView: View {
                 networkCard
                 devicesCard
             }
+            if !state.displays.displays.isEmpty { brightnessCard }
             junkButton
         }
     }
@@ -39,17 +42,12 @@ struct OverviewView: View {
                 .frame(height: 46)
                 .padding(.top, 38)
             HStack(alignment: .top) {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(health.title)
-                        .font(.system(size: 19, weight: .semibold))
-                        .foregroundStyle(headlineColor)
-                    Text(health.detail)
-                        .font(.system(size: 12))
-                        .monospacedDigit()
-                        .foregroundStyle(PulseTheme.textSecondary)
-                }
-                .lineLimit(1)
-                .accessibilityElement(children: .combine)
+                Text(health.title)
+                    .font(.system(size: 19, weight: .semibold))
+                    .foregroundStyle(headlineColor)
+                    .lineLimit(1)
+                    .padding(.top, 2) // Level with the button
+                    .accessibilityAddTraits(.isHeader)
                 Spacer()
                 IconButton(systemImage: "gearshape", label: "Settings") { state.navigate(to: .settings) }
             }
@@ -76,10 +74,10 @@ struct OverviewView: View {
     }
 
     private var memoryCard: some View {
-        let free = Formatters.split(Formatters.memoryBytes(state.memory.availableBytes))
+        let available = Formatters.split(Formatters.memoryBytes(state.memory.availableBytes))
         return ReadingCard(
             systemImage: "memorychip", title: "Memory",
-            value: free.value, unit: "\(free.unit) free",
+            value: available.value, unit: "\(available.unit) available",
             fraction: state.memory.usedPercent / 100,
             level: state.memory.pressure.level,
             caption: state.memory.pressure.label
@@ -213,6 +211,79 @@ struct OverviewView: View {
                 }
             }
             .frame(height: 94, alignment: .top)
+        }
+    }
+
+    // MARK: Brightness
+
+    private var brightnessCard: some View {
+        PulseCard(padding: 0) {
+            VStack(alignment: .leading, spacing: 0) {
+                Button { showsBrightness.toggle() } label: {
+                    HStack(spacing: 8) {
+                        CardTitle(systemImage: "sun.max", title: "Brightness", showsChevron: false)
+                        if !showsBrightness {
+                            Text(brightnessSummary)
+                                .font(.system(size: 12, weight: .medium))
+                                .monospacedDigit()
+                                .foregroundStyle(PulseTheme.textMuted)
+                        }
+                        Image(systemName: "chevron.down")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(brightnessHover ? PulseTheme.textPrimary : PulseTheme.textMuted)
+                            .rotationEffect(.degrees(showsBrightness ? 180 : 0))
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 10)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .onHover { brightnessHover = $0 }
+                .accessibilityLabel(showsBrightness ? "Hide brightness" : "Show brightness")
+
+                if showsBrightness {
+                    VStack(alignment: .leading, spacing: 10) {
+                        ForEach(state.displays.displays) { brightnessRow($0) }
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.bottom, 10)
+                }
+            }
+        }
+    }
+
+    /// Shown while the sliders are folded away.
+    private var brightnessSummary: String {
+        let displays = state.displays.displays
+        return displays.count == 1 ? percent(displays[0].level) : "\(displays.count) monitors"
+    }
+
+    private func percent(_ level: Double) -> String {
+        "\(Int((level * 100).rounded()))%"
+    }
+
+    private func brightnessRow(_ display: ExternalDisplay) -> some View {
+        VStack(alignment: .leading, spacing: 5) {
+            HStack(spacing: 7) {
+                Text(display.name)
+                    .foregroundStyle(PulseTheme.textPrimary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                Spacer(minLength: 8)
+                if display.controlsMonitor, display.level < BrightnessLevel.hardwareFloor {
+                    Text("Extra dim")
+                        .foregroundStyle(PulseTheme.textMuted)
+                }
+                Text(percent(display.level))
+                    .monospacedDigit()
+                    .foregroundStyle(PulseTheme.textSecondary)
+            }
+            .font(.system(size: 12, weight: .medium))
+            .accessibilityHidden(true) // The slider says the same
+            BrightnessSlider(
+                name: display.name, level: display.level,
+                mark: display.controlsMonitor ? BrightnessLevel.hardwareFloor : nil
+            ) { state.displays.setLevel($0, for: display.id) }
         }
     }
 

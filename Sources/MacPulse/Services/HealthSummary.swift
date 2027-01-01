@@ -6,7 +6,6 @@ struct HealthSummary: Equatable, Sendable {
 
     let level: Level
     let title: String
-    let detail: String
 
     /// Shared with the cards, so a card is never coloured while the headline says all is well.
     static func batteryLevel(_ battery: BatterySnapshot) -> Level {
@@ -28,44 +27,41 @@ struct HealthSummary: Equatable, Sendable {
         devices: [BluetoothDeviceItem]
     ) -> HealthSummary {
         guard memory.totalBytes > 0 else {
-            return HealthSummary(level: .checking, title: "Checking your Mac…", detail: "This takes a moment")
+            return HealthSummary(level: .checking, title: "Checking your Mac…")
         }
         let batteryLevel = batteryLevel(battery)
         let storageLevel = storageLevel(storage)
 
         if memory.pressure == .critical {
-            return HealthSummary(level: .critical, title: "Memory pressure is high", detail: "Your Mac may slow down. Quit an app you aren't using.")
+            return HealthSummary(level: .critical, title: "Memory pressure is high")
         }
         if batteryLevel == .critical {
-            return HealthSummary(level: .critical, title: "Battery is almost empty", detail: "\(battery.percentage)% left, plug in soon")
+            return HealthSummary(level: .critical, title: "Battery is almost empty")
         }
         if cpu.isThrottledByHeat {
-            return HealthSummary(level: .critical, title: "Your Mac is too hot", detail: "macOS is slowing it down to cool off")
+            return HealthSummary(level: .critical, title: "Your Mac is too hot")
         }
         if storageLevel == .critical {
-            return HealthSummary(level: .critical, title: "Storage is almost full", detail: "\(Formatters.bytes(storage.availableBytes)) left")
+            return HealthSummary(level: .critical, title: "Storage is almost full")
         }
         if memory.pressure == .warning {
-            return HealthSummary(level: .warning, title: "Memory is getting tight", detail: "Quitting a large app will help")
+            return HealthSummary(level: .warning, title: "Memory is getting tight")
         }
         if batteryLevel == .warning {
-            return HealthSummary(level: .warning, title: "Battery is low", detail: "\(battery.percentage)% left")
+            return HealthSummary(level: .warning, title: "Battery is low")
         }
         if let temperature = battery.temperatureCelsius, temperature >= BatterySnapshot.hotCelsius {
-            return HealthSummary(level: .warning, title: "Battery is hot", detail: "Move your Mac somewhere cooler")
+            return HealthSummary(level: .warning, title: "Battery is hot")
         }
         if cpu.totalPercent >= 85 {
-            return HealthSummary(level: .warning, title: "CPU is working hard", detail: "Open CPU to see which app is responsible")
+            return HealthSummary(level: .warning, title: "CPU is working hard")
         }
         if storageLevel == .warning {
-            return HealthSummary(level: .warning, title: "Storage is filling up", detail: "\(Formatters.bytes(storage.availableBytes)) left")
+            return HealthSummary(level: .warning, title: "Storage is filling up")
         }
-        if let device = devices.first(where: { ($0.batteryPercent ?? 100) <= 15 }), let percent = device.batteryPercent {
-            return HealthSummary(level: .warning, title: "A device needs charging", detail: "\(percent)% left on \(device.name)")
+        if devices.contains(where: { ($0.batteryPercent ?? 100) <= 15 }) {
+            return HealthSummary(level: .warning, title: "A device needs charging")
         }
-        return HealthSummary(
-            level: .good, title: "Running smoothly",
-            detail: "Up \(Formatters.uptime(cpu.uptimeSeconds)) since the last restart"
-        )
+        return HealthSummary(level: .good, title: "Running smoothly")
     }
 }
