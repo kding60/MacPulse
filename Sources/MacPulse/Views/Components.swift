@@ -312,7 +312,9 @@ struct ProcessListView: View {
     let title: String
     let state: AppState
     let processes: [ProcessConsumer]
-    let metric: (ProcessConsumer) -> (text: String, isHigh: Bool)
+    let metric: (_ cpuPercent: Double, _ memoryBytes: UInt64) -> (text: String, isHigh: Bool)
+    /// The app opened up to show what is running inside it.
+    @State var expanded: pid_t?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -336,10 +338,12 @@ struct ProcessListView: View {
                     .frame(maxWidth: .infinity)
                     .padding(.vertical, 14)
                 } else if state.showsAllProcesses {
-                    ScrollView { rows }
-                        .frame(height: min(275, CGFloat(processes.count) * 29 - 1)) // Cuts a row in half, to show there is more
+                    ScrollView {
+                        LazyVStack(spacing: 1) { rows } // Can be several hundred
+                    }
+                        .frame(height: min(275, listHeight)) // Cuts a row in half, to show there is more
                 } else {
-                    rows
+                    VStack(spacing: 1) { rows } // Not lazy: that guesses its height, leaving a gap when an app is opened up
                 }
             }
         }
@@ -350,15 +354,54 @@ struct ProcessListView: View {
     /// outside a scroll view would freeze the window.
     private var shown: [ProcessConsumer] { state.showsAllProcesses ? processes : Array(processes.prefix(5)) }
 
+    private var listHeight: CGFloat {
+        let parts = processes.first { $0.id == expanded }?.parts.count ?? 0
+        return CGFloat(processes.count) * 29 - 1 + (parts > 0 ? CGFloat(parts) * 20 + 7 : 0)
+    }
+
     private var rows: some View {
-        LazyVStack(spacing: 1) { // "Show all" can be several hundred rows
-            ForEach(shown) { process in
-                let reading = metric(process)
-                ProcessRow(process: process, metricText: reading.text, isHigh: reading.isHigh) {
+        ForEach(shown) { process in
+            let reading = metric(process.cpuPercent, process.memoryBytes)
+            let isExpanded = expanded == process.id && !process.parts.isEmpty
+            VStack(spacing: 0) {
+                ProcessRow(process: process, metricText: reading.text, isHigh: reading.isHigh, isExpanded: isExpanded) {
+                    expanded = isExpanded ? nil : process.id
+                } onQuit: {
                     state.quitProcess(process)
+                }
+                if isExpanded {
+                    ForEach(process.parts) { part in
+                        partRow(part)
+                    }
+                    Color.clear.frame(height: 6)
                 }
             }
         }
+    }
+}
+
+extension ProcessListView {
+    private func partRow(_ part: ProcessPart) -> some View {
+        HStack(spacing: 5) {
+            Text(part.name)
+                .foregroundStyle(PulseTheme.textSecondary)
+                .lineLimit(1)
+                .truncationMode(.middle)
+            if part.count > 1 {
+                Text("×\(part.count)")
+                    .foregroundStyle(PulseTheme.textMuted)
+                    .accessibilityLabel("\(part.count) processes")
+            }
+            Spacer(minLength: 8)
+            Text(metric(part.cpuPercent, part.memoryBytes).text)
+                .foregroundStyle(PulseTheme.textMuted)
+        }
+        .font(.system(size: 11.5))
+        .monospacedDigit()
+        .frame(height: 20)
+        .padding(.leading, 35) // Under the app's name
+        .padding(.trailing, 6)
+        .accessibilityElement(children: .combine)
     }
 }
 
@@ -366,6 +409,8 @@ private struct ProcessRow: View {
     let process: ProcessConsumer
     let metricText: String
     let isHigh: Bool
+    let isExpanded: Bool
+    let onToggle: () -> Void
     let onQuit: () -> Void
     @State private var hovering = false
 
@@ -379,6 +424,14 @@ private struct ProcessRow: View {
                 .foregroundStyle(process.isApp ? PulseTheme.textPrimary : PulseTheme.textSecondary)
                 .lineLimit(1)
                 .truncationMode(.middle)
+            if !process.parts.isEmpty {
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 8.5, weight: .semibold))
+                    .foregroundStyle(hovering ? PulseTheme.textPrimary : PulseTheme.textMuted)
+                    .rotationEffect(.degrees(isExpanded ? 90 : 0))
+                    .padding(.leading, -3)
+                    .accessibilityHidden(true)
+            }
             Spacer(minLength: 8)
             if process.canQuit {
                 Button("Quit", action: onQuit)
@@ -404,12 +457,17 @@ private struct ProcessRow: View {
                 .fill(Color.white.opacity(hovering ? 0.06 : 0))
         )
         .contentShape(Rectangle())
+        .onTapGesture { if !process.parts.isEmpty { onToggle() } }
         .onHover { hovering = $0 }
+        .help(process.parts.isEmpty ? "" : (isExpanded ? "Hide what's running inside" : "Show what's running inside"))
         .contextMenu {
             if process.canQuit { Button("Quit \(process.name)", action: onQuit) }
         }
         .accessibilityElement(children: .combine)
         .accessibilityActions {
+            if !process.parts.isEmpty {
+                Button(isExpanded ? "Hide what's running inside" : "Show what's running inside", action: onToggle)
+            }
             if process.canQuit { Button("Quit", action: onQuit) }
         }
     }

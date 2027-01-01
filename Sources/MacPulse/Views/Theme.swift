@@ -347,6 +347,55 @@ struct ChargeLimitSlider: View {
     }
 }
 
+struct BrightnessSlider: View {
+    let name: String
+    let level: Double
+    /// Where the monitor is as dim as it goes, and the picture is darkened instead.
+    let mark: Double?
+    let onChange: (Double) -> Void
+
+    var body: some View {
+        GeometryReader { geo in
+            let trackWidth = max(1, geo.size.width - 16)
+            let thumbX = 8 + trackWidth * min(1, max(0, level))
+            ZStack(alignment: .leading) {
+                Capsule()
+                    .fill(Color.white.opacity(0.11))
+                    .frame(height: 6)
+                Capsule()
+                    .fill(PulseTheme.blue)
+                    .frame(width: thumbX, height: 6)
+                if let mark {
+                    RoundedRectangle(cornerRadius: 1)
+                        .fill(Color.white.opacity(0.55))
+                        .frame(width: 2, height: 10)
+                        .position(x: 8 + trackWidth * mark, y: geo.size.height / 2)
+                }
+                Circle()
+                    .fill(Color.white)
+                    .frame(width: 16, height: 16)
+                    .shadow(color: Color.black.opacity(0.35), radius: 3, x: 0, y: 1)
+                    .position(x: thumbX, y: geo.size.height / 2)
+            }
+            .contentShape(Rectangle())
+            .gesture(
+                DragGesture(minimumDistance: 0).onChanged { drag in
+                    let new = (min(1, max(0, (drag.location.x - 8) / trackWidth)) * 100).rounded() / 100
+                    if new != level { onChange(new) }
+                }
+            )
+        }
+        .frame(height: 20)
+        .help(mark == nil ? "Darkens the picture. This monitor can't be controlled directly." : "Below the mark, the picture is darkened further")
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("\(name) brightness")
+        .accessibilityValue("\(Int((level * 100).rounded()))%")
+        .accessibilityAdjustableAction { direction in
+            onChange(min(1, max(0, level + (direction == .increment ? 0.05 : -0.05))))
+        }
+    }
+}
+
 struct DetailHeader: View {
     let title: String
     var subtitle: String? = nil

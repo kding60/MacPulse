@@ -40,7 +40,7 @@ struct CPUDetailView: View {
             }
 
             ProcessListView(title: "Using the most CPU", state: state, processes: state.topCPUConsumers) {
-                (String(format: "%.1f%%", $0.cpuPercent), $0.cpuPercent > 80)
+                cpu, _ in (String(format: "%.1f%%", cpu), cpu > 80)
             }
 
             DetailsSection(page: "cpu", rows: detailRows) {
@@ -467,7 +467,7 @@ struct MemoryDetailView: View {
                     HStack {
                         VStack(alignment: .leading, spacing: 2) {
                             HStack(alignment: .firstTextBaseline, spacing: 6) {
-                                Text("\(Formatters.memoryBytes(state.memory.availableBytes)) free")
+                                Text("\(Formatters.memoryBytes(state.memory.availableBytes)) available")
                                     .font(.system(size: 15, weight: .bold))
                                     .monospacedDigit()
                                     .foregroundStyle(PulseTheme.textPrimary)
@@ -520,7 +520,7 @@ struct MemoryDetailView: View {
             }
 
             ProcessListView(title: "Using the most memory", state: state, processes: state.topMemoryConsumers) {
-                (Formatters.memoryBytes($0.memoryBytes), $0.memoryBytes > state.memory.totalBytes / 4)
+                _, bytes in (Formatters.memoryBytes(bytes), bytes > state.memory.totalBytes / 4)
             }
 
             DetailsSection(page: "memory", rows: [

@@ -215,6 +215,12 @@ struct SettingsView: View {
                     )) { settingLabel("Open MacPulse at login") }
                     .toggleStyle(.switch)
                     .controlSize(.small)
+
+                    if LevelPercentageController.isSupported {
+                        Toggle(isOn: $state.showsLevelPercentage) { settingLabel("Show % on the volume and brightness bar") }
+                            .toggleStyle(.switch)
+                            .controlSize(.small)
+                    }
                 }
             }
 

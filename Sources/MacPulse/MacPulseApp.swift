@@ -50,6 +50,11 @@ final class AppState {
     /// Lists every running process on the CPU and Memory pages instead of the top five apps.
     var showsAllProcesses = false
 
+    /// Brightness of external monitors.
+    let displays = DisplayController()
+    /// Puts a percentage on the volume and brightness bar macOS shows.
+    @ObservationIgnored private let levelPercentage = LevelPercentageController()
+
     // Actions & async states
     var isTestingSpeed = false
     var speedTestResult: SpeedTestResult?
@@ -112,6 +117,12 @@ final class AppState {
     var menuBarStyle: MenuBarStyle {
         didSet { UserDefaults.standard.set(menuBarStyle.rawValue, forKey: "menuBarStyle") }
     }
+    var showsLevelPercentage: Bool {
+        didSet {
+            UserDefaults.standard.set(showsLevelPercentage, forKey: "showsLevelPercentage")
+            levelPercentage.isEnabled = showsLevelPercentage
+        }
+    }
     var launchAtLogin: Bool = false
 
     // Internal services & synchronization (ignored by @Observable)
@@ -152,6 +163,7 @@ final class AppState {
         self.chargeLimitPercent = (50...100).contains(savedLimit) ? savedLimit : 80
         self.useFahrenheit = defaults.object(forKey: "useFahrenheit") as? Bool ?? true
         self.menuBarStyle = MenuBarStyle(rawValue: defaults.string(forKey: "menuBarStyle") ?? "") ?? .iconOnly
+        self.showsLevelPercentage = defaults.object(forKey: "showsLevelPercentage") as? Bool ?? true
         self.launchAtLogin = SMAppService.mainApp.status == .enabled
 
         // Chain initial battery governance after helper check so startup never races
@@ -236,6 +248,7 @@ final class AppState {
         isPopoverOpen = true
         refreshVolumeCapacityInstant()
         refreshFastTelemetry(forceImmediate: true)
+        displays.refresh() // Their own buttons may have been used
         if usesNativeLimit {
             smcLastError = nil
             sendNative(.sync(batteryPercent: battery.percentage))
@@ -764,6 +777,9 @@ final class AppState {
         }
     }
 
+    /// Separate from init, so tests don't put anything on the screen.
+    func startLevelPercentage() { levelPercentage.isEnabled = showsLevelPercentage }
+
     func quitApp() {
         restoreChargingOnQuitIfNeeded()
         NSApplication.shared.terminate(nil)
@@ -905,7 +921,14 @@ struct PopoverRootView: View {
 
 @main
 struct MacPulseApp: App {
-    @State private var state = AppState()
+    @State private var state: AppState
+
+    init() {
+        let state = AppState()
+        state.displays.start()
+        Task { @MainActor in state.startLevelPercentage() } // Once the app is ready to have windows
+        _state = State(initialValue: state)
+    }
 
     var body: some Scene {
         MenuBarExtra {
