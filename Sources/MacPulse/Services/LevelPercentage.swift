@@ -131,11 +131,18 @@ enum LevelText {
 
 @MainActor
 private final class LevelLabelPanel {
-    private let panel: NSPanel
+    /// A new one for each bar: macOS can come to keep a hidden window on a single desktop, even one that is set to be on
+    /// all of them, and the percentage would then be missing on the others.
+    private var panel: NSPanel?
     private let label = NSTextField(labelWithString: "")
 
     init() {
-        panel = NSPanel(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: true)
+        label.font = .monospacedDigitSystemFont(ofSize: 12, weight: .medium)
+        label.textColor = NSColor(white: 0.95, alpha: 1) // Like the name beside it, which is white in light mode too
+    }
+
+    private func makePanel() -> NSPanel {
+        let panel = NSPanel(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: true)
         panel.isOpaque = false
         panel.backgroundColor = .clear
         panel.hasShadow = false
@@ -144,13 +151,14 @@ private final class LevelLabelPanel {
         panel.isReleasedWhenClosed = false
         panel.animationBehavior = .none
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
-        label.font = .monospacedDigitSystemFont(ofSize: 12, weight: .medium)
-        label.textColor = NSColor(white: 0.95, alpha: 1) // Like the name beside it, which is white in light mode too
         panel.contentView = label
+        return panel
     }
 
     func show(_ text: String, on bar: LevelBarWindow, opacity: Double) {
         guard let screen = NSScreen.screens.first else { return }
+        let panel = self.panel ?? makePanel()
+        self.panel = panel
         if label.stringValue != text { label.stringValue = text }
         let size = label.fittingSize
         let end = bar.textEnd(mainScreenHeight: screen.frame.height)
@@ -165,7 +173,9 @@ private final class LevelLabelPanel {
     }
 
     func hide() {
-        if panel.isVisible { panel.orderOut(nil) }
+        panel?.contentView = nil
+        panel?.close()
+        panel = nil
     }
 }
 
